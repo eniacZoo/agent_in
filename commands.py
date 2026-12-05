@@ -58,6 +58,8 @@ class CliState:
         self.tracker = tracker
         self.quit = False
         self.leaf_id = leaf_id
+        self.prev_work_dir = None     # /dir - 切回用
+        self.pending_note = ""        # 下一条用户消息前要告诉模型的话（如工作目录已切换）
 
 
 def handle(prompt, state):
@@ -522,6 +524,72 @@ def _cmd_del(_state, arg):
         print(f"  {msg}")
 
 
+def resolve_dir(raw, base, prev=None):
+    """把 /dir 的参数解析成绝对路径。支持相对路径、~、%VAR% / $VAR、引号、「-」（上一个目录）。
+    返回 (path, err)。"""
+    s = (raw or "").strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'":
+        s = s[1:-1].strip()
+    if s == "-":
+        if not prev:
+            return None, "没有上一个目录"
+        s = prev
+    s = os.path.expandvars(os.path.expanduser(s))
+    if not os.path.isabs(s):
+        s = os.path.join(base, s)
+    path = os.path.abspath(s)
+    if not os.path.exists(path):
+        return None, f"目录不存在：{path}"
+    if not os.path.isdir(path):
+        return None, f"这是文件，不是目录：{path}"
+    return path, None
+
+
+def _dir_overview(path, limit=8):
+    """新目录一眼概览：子目录数、文件数、前几项。"""
+    try:
+        names = sorted(os.listdir(path), key=lambda n: (not os.path.isdir(os.path.join(path, n)), n.lower()))
+    except OSError as e:
+        return f"（无法列出目录：{e}）"
+    names = [n for n in names if not n.startswith(".")]
+    dirs = [n for n in names if os.path.isdir(os.path.join(path, n))]
+    files = [n for n in names if n not in dirs]
+    shown = [n + ("/" if n in dirs else "") for n in names[:limit]]
+    more = f" …共 {len(names)} 项" if len(names) > limit else ""
+    return f"{len(dirs)} 个子目录、{len(files)} 个文件：" + ("  ".join(shown) if shown else "（空）") + more
+
+
+def _cmd_dir(state, arg):
+    """/dir [路径|-]：查看或切换工作目录。"""
+    if not (arg or "").strip():
+        print(f"  当前工作目录：{_c(state.work_dir, _C_CYAN)}")
+        if state.prev_work_dir:
+            print(f"  上一个：{state.prev_work_dir}（/dir - 切回）")
+        usage = "用法：/dir 路径   /dir ..   /dir ~\\Desktop   /dir -"
+        print("  " + _c(usage, _C_GRAY))
+        return
+    target, err = resolve_dir(arg, state.work_dir, state.prev_work_dir)
+    if err:
+        print(f"  {_c(ui.ICO_FAIL + ' ' + err, _C_RED)}")
+        return
+    if os.path.normcase(target) == os.path.normcase(state.work_dir):
+        print(f"  已经在 {target}")
+        return
+    old = state.work_dir
+    state.prev_work_dir = old
+    state.work_dir = target
+    tools.WORK_DIR = target
+    tools.ensure_temp_dir(target)
+    state.pending_note = (f"（系统提示：工作目录已从 {old} 切换到 {target}。之后的相对路径都相对于新目录；"
+                          f"之前对话里出现的相对路径属于旧目录。）")
+    logger.info("work_dir_changed", {"from": old, "to": target, "session_id": state.sid})
+    print(f"  {_c(ui.ICO_OK + ' 工作目录：' + target, _C_GREEN)}")
+    print(f"  {_c(_dir_overview(target), _C_GRAY)}")
+    alive = [j.id for j in tools.JOBS.values() if j.ended is None]
+    if alive:
+        print(f"  {_c('后台任务 ' + ', '.join(alive) + ' 仍在旧目录里运行，用 /quit 退出时会停掉', _C_YELLOW)}")
+
+
 def _cmd_think(state, arg):
     """/think [fold|stream|off]：思考显示方式。不带参数显示当前值。"""
     a = (arg or "").strip().lower()
@@ -612,5 +680,7 @@ _COMMANDS = {
     "/read-skill": _cmd_read_skill,
     "/debug": _cmd_debug,
     "/think": _cmd_think,
+    "/dir": _cmd_dir,
+    "/cd": _cmd_dir,
     "/clean": _cmd_clean,
 }

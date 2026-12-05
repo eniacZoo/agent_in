@@ -42,7 +42,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 PRODUCT = "agent_in"
 FORMAT = 1
 PROTECTED_FILES = {"agent_config.json", "capability_cache.json", "skills/.trusted.json"}
-PROTECTED_DIRS = {"sessions", "logs", "memory", "usage", "temp", "backups", "updates", ".git"}
+PROTECTED_DIRS = {"sessions", "logs", "memory", "usage", "temp", "backups", "updates", "bin", ".git"}
 _VERSION_RE = re.compile(r'^VERSION\s*=\s*["\']([^"\']+)["\']', re.M)
 
 

@@ -695,7 +695,13 @@ def _summarize_args(name, args):
     if name in ("view_image",):
         return str(a.get("path", "?"))
     if name == "preview_page":
-        return str(a.get("url", "?"))
+        acts = a.get("actions") or []
+        return str(a.get("url", "?")) + (f"  ({len(acts)} 步交互)" if isinstance(acts, list) and acts else "")
+    if name == "web_fetch":
+        return str(a.get("url", "?")) + ("  [渲染]" if a.get("render") else "") + \
+            (f"  → {a.get('save_as')}" if a.get("save_as") else "")
+    if name == "web_search":
+        return _short(a.get("query", "?"), 60)
     s = json.dumps(a, ensure_ascii=False)
     return _short(s, 60)
 
@@ -869,6 +875,34 @@ def _result_lines(name, args, verdict, result):
         return "ok", out or [_dim("待办已更新")]
     if name == "job":
         return "ok", _tail_lines(r, 4, width) or [_dim("（没有输出）")]
+    if name == "web_fetch":
+        if r.startswith("OK: 已下载"):
+            return "ok", [_dim(_fit(first[4:], width)) + note]
+        m = re.search(r"正文 (\d+) 字", r)
+        title = first.replace("[网页] ", "", 1)
+        return "ok", [_dim(_fit(title, width - 14) + (f" · {fmt_chars(int(m.group(1)))} 字" if m else ""))]
+    if name == "web_search":
+        items = re.findall(r"^\d+\. (.+)$", r, re.M)
+        head = re.search(r"（(\w+)，(\d+) 条）", first)
+        lines = [_dim(f"{head.group(2)} 条结果（{head.group(1)}）" if head else _fit(first, width))]
+        return "ok", lines + [_dim(f"{G_BULLET} " + _fit(t, width - 2)) for t in items[:3]]
+    if name == "preview_page":
+        t = re.search(r"^title: (.*)$", r, re.M)
+        errs = re.search(r"^console_errors: (.*)$", r, re.M)
+        n_err = 0 if not errs or errs.group(1).strip() in ("[]", "") else errs.group(1).count("\",") + 1
+        n_net = len(re.findall(r"^failed_requests: ", r, re.M))
+        failed = re.findall(r"^step (\d+): .* FAILED", r, re.M)
+        bits = [_fit((t.group(1) if t else "") or "(无标题)", width - 30)]
+        if n_err:
+            bits.append(_color(f"控制台错误 {n_err}", C_YELLOW))
+        if n_net:
+            bits.append(_color("有失败请求", C_YELLOW))
+        if failed:
+            bits.append(_color(f"第 {failed[0]} 步失败", C_RED))
+        steps = len(re.findall(r"^step \d+:", r, re.M))
+        if steps and not failed:
+            bits.append(_dim(f"{steps} 步交互通过"))
+        return ("warn" if (n_err or n_net or failed) else "ok"), [" · ".join(bits)]
     return "ok", [_dim(_fit(first, width)) + note]
 
 
@@ -1270,6 +1304,7 @@ def print_help():
         ("/provider [name]", "切换 provider"),
         ("/model [provider] [low|medium|xhigh]", "切换模型 / 思考强度"),
         ("/think [fold|stream|off]", "思考显示：折叠成一行 / 流式全文 / 不显示"),
+        ("/dir [路径|-]", "查看 / 切换工作目录（- 切回上一个）"),
         ("/probe [force]", "探测模型能力"),
         ("/memory", "查看记忆"),
         ("/memory add <text>", "追加记忆"),

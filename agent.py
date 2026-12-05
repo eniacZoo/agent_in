@@ -284,8 +284,13 @@ def run_interactive(work_dir, model=None, resume=None, session_id=None, probe=No
         logger.info("turn_start", {"turn": state.turn, "session_id": state.sid})
         ui.turn_start(state.turn, state.sid, prompt)
 
+        work_dir = state.work_dir            # /dir 可能切换过
         turn_images = _encode_image_paths(vision.guess_image_files(prompt), work_dir)
-        user = {"role": "user", "content": prompt}
+        content = prompt
+        if state.pending_note:
+            content = state.pending_note + "\n\n" + prompt
+            state.pending_note = ""
+        user = {"role": "user", "content": content}
         session.stamp_missing([user], fallback_parent=state.leaf_id)
         state.messages.append(user)
         state.leaf_id = user["id"]

@@ -14,6 +14,9 @@ updates/
 backups/
 *.update-tmp
 
+# install.ps1 生成的启动器
+bin/
+
 # 会话、日志、用量、能力缓存
 logs/
 sessions/

@@ -25,5 +25,11 @@
         }
       }
     }
+  },
+  "web": {
+    "search_engine": "auto",
+    "brave_api_key": "",
+    "tavily_api_key": "",
+    "searxng_url": ""
   }
 }

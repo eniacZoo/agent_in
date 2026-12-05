@@ -361,11 +361,15 @@ BASE_TOOLS = [
         "type": "function",
         "function": {
             "name": "python",
-            "description": "Run a Python snippet directly (no shell quoting). Uses the current interpreter with vendor packages (openpyxl, pandas, docx, pptx...). The script stays in this session's run/ directory; edit that file instead of writing a new one. Print what you need to see; keep output small (summaries, not whole tables). Use save_as only for a script the user wants to keep.",
+            "description": "Run Python directly (no shell quoting). Uses the current interpreter with vendor packages (openpyxl, pandas, docx, pptx...). Pass code for a new snippet; it is saved in this session's run/ directory. To fix and re-run it, edit_file that script and call python again with script=<its path> instead of pasting the whole code again. Print what you need to see; keep output small (summaries, not whole tables). Use save_as only for a script the user wants to keep.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "code": {"type": "string", "description": "Python source code"},
+                    "code": {"type": "string", "description": "Python source code (for a new snippet)"},
+                    "script": {
+                        "type": "string",
+                        "description": "Run an existing .py file instead of code, e.g. the run/ script from an earlier call after you edited it.",
+                    },
                     "timeout": {
                         "type": "integer",
                         "description": "Seconds to wait in the foreground before it moves to background (default 15, max 300).",
@@ -375,7 +379,7 @@ BASE_TOOLS = [
                         "description": "Optional path to keep the script at (relative to working directory).",
                     },
                 },
-                "required": ["code"],
+                "required": [],
             },
         },
     },
@@ -383,16 +387,63 @@ BASE_TOOLS = [
         "type": "function",
         "function": {
             "name": "preview_page",
-            "description": "Open a local page in the system Edge browser and screenshot it at 1440x900 and 390x844. Use this after starting your own dev server. Do not write a Playwright script, do not install a browser, and do not patch Playwright. If Edge is missing or the page does not open, report the reason and stop.",
+            "description": "Check a page you built: open it in the system Edge browser, wait until it has loaded and charts have drawn, optionally run interaction steps, then screenshot at 1440x900 and 390x844. Returns title, visible text, console errors, failed network requests and each step's result; screenshots are attached for vision models. A static .html file can be given as a path (no server needed); for apps with a backend, start the server first and pass http://127.0.0.1:<port>/. Do not write your own Playwright script or install a browser. If Edge is missing or the page does not open, report the reason and stop.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "url": {
                         "type": "string",
-                        "description": "http:// or https:// URL, usually http://127.0.0.1:<port>/",
+                        "description": "http(s) URL such as http://127.0.0.1:8000/, or a local .html path relative to the working directory",
+                    },
+                    "actions": {
+                        "type": "array",
+                        "description": (
+                            "Optional steps run on the desktop page before its screenshot, in order. Each item is one of: "
+                            "{\"click\": selector}, {\"fill\": selector, \"value\": text}, {\"press\": key, \"selector\": optional}, "
+                            "{\"select\": selector, \"value\": option}, {\"check\": selector}, {\"wait\": ms}, "
+                            "{\"wait_for\": selector}, {\"scroll\": \"bottom\" or pixels}. Selectors are CSS or text=..., "
+                            "e.g. [{\"fill\": \"#name\", \"value\": \"张三\"}, {\"click\": \"text=保存\"}, {\"wait_for\": \".toast\"}]."
+                        ),
+                        "items": {"type": "object"},
+                    },
+                    "wait_ms": {
+                        "type": "integer",
+                        "description": "Extra wait after load for charts and animations (default 800, max 10000).",
                     },
                 },
                 "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_fetch",
+            "description": "Read a web page (http/https GET) and return its readable text: title, headings, paragraphs, lists, table rows, and numbered links [n]. Use this instead of writing urllib/requests/curl scripts. Long pages are cut; the full text is saved to a file you can read_file in parts. Set render=true when the page builds its content with JavaScript (the result is almost empty without it); it uses the system Edge. Files (pdf/xlsx/docx/zip/images) are downloaded to the task folder and the path is returned: then use read_file or view_image. No login, no POST.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "http:// or https:// address"},
+                    "render": {"type": "boolean", "description": "Run the page's JavaScript in headless Edge before reading (slower, ~5-15s)."},
+                    "max_chars": {"type": "integer", "description": "How much text to return (default 12000, max 16000). The rest stays in the saved file."},
+                    "save_as": {"type": "string", "description": "Save the raw response (page or file) to this path in the working directory."},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Search the web and return the top results (title, URL, snippet). Then open the relevant ones with web_fetch; do not answer from snippets alone. Needs internet access: on an offline intranet it fails quickly, so ask the user for the URL instead.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Search words. Add site:example.com to limit to one site."},
+                    "count": {"type": "integer", "description": "Number of results (default 8, max 15)."},
+                },
+                "required": ["query"],
             },
         },
     },
@@ -588,6 +639,10 @@ def execute(tool_name, args, confirm_fn=None, input_fn=None, session_id=None):
             result = _exec_python(args)
         elif tool_name == "preview_page":
             result = _exec_preview_page(args)
+        elif tool_name == "web_fetch":
+            result = _exec_web_fetch(args)
+        elif tool_name == "web_search":
+            result = _exec_web_search(args)
         elif tool_name == "job":
             result = _exec_job(args)
         elif tool_name == "todo_write":
@@ -648,6 +703,10 @@ def _apply_verdict(verdict, tool_name, source, confirm_fn, input_fn, session_id)
 
 def _security_gate(tool_name, args, confirm_fn, input_fn, session_id):
     """路径/命令守卫 + 覆盖确认 + 多处替换确认。拒绝时返回字符串。"""
+    if tool_name == "web_fetch" and args.get("save_as"):
+        # 下载到指定路径等同写文件：出界、敏感路径、覆盖都按 write_file 审批
+        return _security_gate("write_file", {"path": args.get("save_as"), "content": ""},
+                              confirm_fn, input_fn, session_id)
     if tool_name in ("shell", "write_file", "edit_file"):
         guard_args = args
         if tool_name in ("write_file", "edit_file"):
@@ -1391,14 +1450,45 @@ def _exec_shell(args, confirm_fn=None):
 
 
 def _script_keep_note(script):
-    return "\n脚本留在本会话: {}。要改就 edit_file 这个文件，不要另写一份。".format(script)
+    return ("\n脚本留在本会话: {}。要改就 edit_file 这个文件，再用 python 工具 script=这个路径 重跑，"
+            "不要另写一份。").format(script)
+
+
+def _run_existing_script(path_arg, args):
+    """python 工具的 script=：重跑一个已有的 .py（改完 run/ 里的脚本后用）。"""
+    path = _resolve_path(str(path_arg))
+    if not path.is_file():
+        return f"Error: 找不到脚本 {path}"
+    if path.suffix.lower() != ".py":
+        return f"Error: script 只接受 .py 文件：{path}"
+    try:
+        src = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as e:
+        return f"Error: 读不了脚本：{e}"
+    blocked = _max_column_error(src)
+    if blocked:
+        return blocked
+    label = "python {}".format(path.name)
+    job = _spawn_process([sys.executable, str(path)], label, script=str(path))
+    wait = _bounded_timeout(args.get("timeout", AUTO_BG_SEC), AUTO_BG_SEC)
+    _wait_job(job, wait)
+    if job.ended is None and _log_size(job) <= (job.read_pos or 0):
+        _wait_first_output(job, _FIRST_OUTPUT_WAIT)
+    if job.ended is None:
+        return _format_running(job, label)
+    return _format_finished(job, label)
 
 
 def _exec_python(args):
     """内联执行 Python。脚本留在本会话的 run/，/clean now 或过期清理才删。"""
     code = args.get("code")
+    script_arg = args.get("script")
+    if script_arg and isinstance(code, str) and code.strip():
+        return "Error: code 和 script 只能给一个：新代码用 code，重跑改过的脚本用 script"
+    if script_arg:
+        return _run_existing_script(script_arg, args)
     if not isinstance(code, str) or not code.strip():
-        return "Error: code required"
+        return "Error: 需要 code（新代码）或 script（已有 .py 的路径）"
     blocked = _max_column_error(code)
     if blocked:
         return blocked
@@ -1464,8 +1554,19 @@ def _format_preview_payload(payload):
         "title: {}".format(payload.get("title") or ""),
         "console_errors: {}".format(json.dumps(payload.get("errors") or [], ensure_ascii=False)),
     ]
+    net = payload.get("network") or []
+    if net:
+        lines.append("failed_requests: {}".format(json.dumps(net[:15], ensure_ascii=False)))
+    steps = payload.get("steps") or []
+    for st in steps:
+        mark = "ok" if st.get("ok") else "FAILED"
+        detail = "" if st.get("ok") else " — " + str(st.get("error") or "")[:200]
+        lines.append("step {}: {} {}{}".format(st.get("i"), json.dumps(st.get("action"), ensure_ascii=False), mark, detail))
     for name in ("desktop", "mobile"):
         lines.append("{}: {}".format(name, shots.get(name) or ""))
+    excerpt = (payload.get("excerpt") or "").strip()
+    if excerpt:
+        lines.append("visible_text（桌面页，节选）:\n" + excerpt[:1500])
     if _vision_enabled():
         for name in ("desktop", "mobile"):
             path = shots.get(name)
@@ -1480,21 +1581,45 @@ def _format_preview_payload(payload):
             PENDING_IMAGES.append(data_url)
         lines.append("截图已附在下一轮。直接根据画面改页面。不要自己写 Playwright。")
     else:
-        lines.append("当前模型不支持图像分析。正文摘要：")
-        lines.append((payload.get("excerpt") or "")[:2000])
+        lines.append("当前模型不支持图像分析，按上面的可见文字、错误与失败请求判断。")
     return "\n".join(lines)
 
 
+def _preview_target(raw):
+    """preview_page 的地址：http(s) 原样；本地 .html 路径转成 file:/// 地址。返回 (url, err)。"""
+    s = str(raw or "").strip().strip("\"'")
+    if re.match(r"^https?://", s, re.I) or s.lower().startswith("file:///"):
+        return s, None
+    if not s:
+        return None, "Error: 需要 url（http 地址或本地 .html 路径）"
+    p = _resolve_path(s)
+    if not p.is_file():
+        return None, f"Error: 找不到页面文件 {p}。有后端的应用先启动服务，再给 http://127.0.0.1:<端口>/"
+    if p.suffix.lower() not in (".html", ".htm", ".svg"):
+        return None, f"Error: 只能直接打开 .html 文件：{p}"
+    return p.as_uri(), None
+
+
 def _exec_preview_page(args):
-    """用当前解释器跑仓库里的固定脚本，打开 Edge 并截图。"""
-    url = str(args.get("url") or "").strip()
-    if not (url.startswith("http://") or url.startswith("https://")):
-        return "Error: url 须以 http:// 或 https:// 开头"
+    """用当前解释器跑仓库里的固定脚本，打开 Edge、按需交互，再截图。"""
+    url, err = _preview_target(args.get("url"))
+    if err:
+        return err
+    actions = args.get("actions") or []
+    if not isinstance(actions, list):
+        return "Error: actions 必须是数组，如 [{\"click\": \"text=保存\"}]"
+    try:
+        wait_ms = max(0, min(int(args.get("wait_ms", 800)), 10000))
+    except (TypeError, ValueError):
+        wait_ms = 800
     script = _preview_script()
     out = task_temp()
+    spec = os.path.join(out, "preview_spec.json")
+    with open(spec, "w", encoding="utf-8") as f:
+        json.dump({"actions": actions, "wait_ms": wait_ms}, f, ensure_ascii=False)
     label = "preview_page {}".format(url)
-    job = _spawn_process([sys.executable, script, url, out], label)
-    _wait_job(job, 60)
+    job = _spawn_process([sys.executable, script, url, out, spec], label)
+    _wait_job(job, 90)
     if job.ended is None and _log_size(job) <= (job.read_pos or 0):
         _wait_first_output(job, _FIRST_OUTPUT_WAIT)
     if job.ended is None:
@@ -1514,6 +1639,181 @@ def _exec_preview_page(args):
                 text += _vendor_abi_hint()
         return text
     return _format_preview_payload(payload)
+
+
+WEB_MAX_CHARS = 12000
+WEB_MAX_CHARS_CAP = 16000
+
+
+def _web_slug(url, ext):
+    import urllib.parse as _up
+    parts = _up.urlsplit(url)
+    base = (parts.netloc + parts.path).strip("/").replace("/", "_") or "page"
+    base = re.sub(r"[^\w.\-]+", "_", base)[:60].strip("_") or "page"
+    return "{}-{}{}".format(base, int(time.time() * 1000) % 10_000_000, ext)
+
+
+def _download_name(r):
+    import urllib.parse as _up
+    cd = (r.get("headers") or {}).get("Content-Disposition") or ""
+    m = re.search(r"filename\*?=(?:UTF-8'')?\"?([^\";]+)", cd, re.I)
+    if m:
+        name = _up.unquote(m.group(1)).strip()
+    else:
+        name = os.path.basename(_up.urlsplit(r["url"]).path) or "download"
+    return re.sub(r'[\\/:*?"<>|]+', "_", name)[:120] or "download"
+
+
+def _cut_lines(text, limit):
+    """按行截到 limit 字以内。返回 (显示部分, 是否截断)。"""
+    if len(text) <= limit:
+        return text, False
+    cut = text.rfind("\n", 0, limit)
+    if cut < limit * 0.6:
+        cut = limit
+    return text[:cut].rstrip(), True
+
+
+_WEB_HOST_FAILS = {}   # 本进程里连不上的网站：host → 次数
+
+
+def _host_of(url):
+    import urllib.parse as _up
+    return (_up.urlsplit(url).hostname or "").lower()
+
+
+def _exec_web_fetch(args):
+    import web
+    url = str(args.get("url") or "").strip()
+    if not url:
+        return "Error: 需要 url"
+    if not re.match(r"^https?://", url, re.I):
+        if re.match(r"^[\w.-]+\.[a-z]{2,}(?::\d+)?(/|$)", url, re.I):
+            url = "https://" + url
+        else:
+            return "Error: url 须以 http:// 或 https:// 开头。本地文件用 read_file"
+    try:
+        limit = int(args.get("max_chars") or WEB_MAX_CHARS)
+    except (TypeError, ValueError):
+        limit = WEB_MAX_CHARS
+    limit = max(2000, min(limit, WEB_MAX_CHARS_CAP))
+    out_dir = taskdir.sub_dir(WORK_DIR, SESSION_ID or "default", "web")
+    save_as = args.get("save_as")
+    host = _host_of(url)
+    if _WEB_HOST_FAILS.get(host, 0) >= 2:
+        return ("Error: {} 本次已经连续 {} 次连不上，跳过。换别的来源，或请用户确认这个网站在本机能否打开"
+                "（内网、代理、地区限制都会导致连不上）。").format(host, _WEB_HOST_FAILS[host])
+
+    if args.get("render"):
+        html, err = web.render(url)
+        if err:
+            if "打不开" in err:
+                _WEB_HOST_FAILS[host] = _WEB_HOST_FAILS.get(host, 0) + 1
+            return "Error: {}".format(err)
+        r = {"url": url, "status": 200, "content_type": "text/html; charset=utf-8", "headers": {},
+             "data": html.encode("utf-8"), "truncated": False}
+        kind, charset = "html", "utf-8（Edge 渲染）"
+    else:
+        try:
+            r = web.fetch(url)
+        except web.WebError as e:
+            msg = str(e)
+            if msg.startswith("连不上"):
+                _WEB_HOST_FAILS[host] = _WEB_HOST_FAILS.get(host, 0) + 1
+                msg += "。同一网站连不上时不要反复重试：换别的来源，或请用户确认本机能否打开"
+            return "Error: {}".format(msg)
+        _WEB_HOST_FAILS.pop(host, None)
+        kind = web.kind_of(r["content_type"], r["url"])
+        charset = ""
+
+    if save_as or kind == "binary":
+        dest = _resolve_path(str(save_as)) if save_as else Path(out_dir) / _download_name(r)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(r["data"])
+        size = len(r["data"])
+        status_note = "" if r["status"] < 400 else "（注意：HTTP {}）".format(r["status"])
+        hint = "用 read_file 读（xlsx/docx/pptx/pdf 会给结构摘要），图片用 view_image" if kind == "binary" \
+            else "用 read_file 查看"
+        return "OK: 已下载 {}（{} 字节，{}）{}{}。{}".format(
+            dest, size, r["content_type"] or "未知类型", status_note,
+            "，内容被截断（超过 10MB）" if r.get("truncated") else "", hint)
+
+    text_raw, cs = web.decode(r["data"], r["content_type"])
+    charset = charset or cs
+    title, links = "", []
+    if kind == "html":
+        title, body, links = web.html_to_text(text_raw, r["url"])
+    elif kind == "json":
+        try:
+            body = json.dumps(json.loads(text_raw), ensure_ascii=False, indent=2)
+        except ValueError:
+            body = text_raw
+    else:
+        body = text_raw
+
+    full = body
+    if links:
+        full += "\n\n## 链接\n" + "\n".join("[{}] {} — {}".format(i, t, u) for i, (t, u) in enumerate(links, 1))
+    saved = os.path.join(out_dir, _web_slug(r["url"], ".md"))
+    with open(saved, "w", encoding="utf-8") as f:
+        f.write("# {}\n\nURL: {}\n\n{}\n".format(title or r["url"], r["url"], full))
+
+    shown, cut = _cut_lines(body, limit)
+    head = ["[网页] {}".format(title or "(无标题)"), "URL: {}".format(r["url"])]
+    if r["url"].rstrip("/") != url.rstrip("/"):
+        head[-1] += "（由 {} 跳转）".format(url)
+    meta = "状态 {} · {} · {} · 正文 {} 字".format(r["status"], (r["content_type"] or "?").split(";")[0],
+                                               charset, len(body))
+    if cut:
+        meta += "（下面是前 {} 字；全文在 {}，用 read_file 分段读）".format(len(shown), saved)
+    else:
+        meta += " · 已存 {}".format(saved)
+    head.append(meta)
+    if kind == "html" and len(body) < 300 and not args.get("render"):
+        head.append("正文很少：页面可能靠 JavaScript 生成内容，试试 render=true")
+    parts = ["\n".join(head), "", shown or "(没有正文)"]
+    if links:
+        top = links[:40]
+        parts.append("\n链接（编号对应正文里的 [n]）：\n" + "\n".join(
+            "[{}] {} — {}".format(i, t[:60], u) for i, (t, u) in enumerate(top, 1)))
+        if len(links) > len(top):
+            parts.append("…另有 {} 个链接在全文文件里".format(len(links) - len(top)))
+    text = "\n".join(parts)
+    if r["status"] >= 400:
+        return "Error: HTTP {}（页面打开了但返回错误）\n{}".format(r["status"], text[:3000])
+    return text
+
+
+def _exec_web_search(args):
+    import web
+    import config as _config
+    query = str(args.get("query") or "").strip()
+    if not query:
+        return "Error: 需要 query"
+    try:
+        n = max(1, min(int(args.get("count") or 8), 15))
+    except (TypeError, ValueError):
+        n = 8
+    cfg = _config.get("web") or {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    try:
+        engine, results = web.search(query, n, engine=cfg.get("search_engine", "auto"),
+                                     searxng_url=cfg.get("searxng_url", ""),
+                                     brave_api_key=cfg.get("brave_api_key", ""),
+                                     tavily_api_key=cfg.get("tavily_api_key", ""))
+    except web.WebError as e:
+        return "Error: {}".format(e)
+    lines = ["[搜索] {}（{}，{} 条）".format(query, engine, len(results))]
+    for i, x in enumerate(results, 1):
+        lines.append("{}. {}".format(i, x["title"]))
+        lines.append("   {}".format(x["url"]))
+        if x.get("snippet"):
+            lines.append("   {}".format(x["snippet"][:220]))
+    if engine == "bing":
+        lines.append("（Bing 网页结果，已去掉不相关的条目；相关性可能不稳定，必要时直接 web_fetch 官方网站）")
+    lines.append("挑相关的用 web_fetch 打开读正文，不要只凭摘要下结论。")
+    return "\n".join(lines)
 
 
 def _exec_job(args):

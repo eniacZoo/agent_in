@@ -22,6 +22,17 @@ import approval
 import audit
 
 
+def _work_dir():
+    """脚本 skill 的运行目录：跟随 /dir 切换后的工作目录（tools 在运行时才导入，避免循环依赖）。"""
+    try:
+        import tools as _tools
+        if _tools.WORK_DIR:
+            return str(_tools.WORK_DIR)
+    except Exception:
+        pass
+    return str(Path(os.environ.get("WORK_DIR", os.getcwd())))
+
+
 # ---------------------------------------------------------------------------
 # 配置
 # ---------------------------------------------------------------------------
@@ -168,7 +179,7 @@ def execute_skill(name, params, session_id=None, confirm_fn=None, input_fn=None)
             cmd,
             capture_output=True,
             timeout=SKILL_TIMEOUT,
-            cwd=str(Path(os.environ.get("WORK_DIR", os.getcwd()))),
+            cwd=_work_dir(),
             env=env,
         )
         elapsed = time.time() - t0
@@ -445,6 +456,13 @@ def list_markdown():
     return result
 
 
+# 旧流程名 → 现在的文件（旧名文件已合并删除，/read-skill 旧名照样能用）
+SKILL_ALIASES = {
+    "读docx": "docx", "读pdf": "pdf", "读pptx": "pptx", "读xlsx": "xlsx", "读网页": "网页",
+    "excel": "xlsx", "word": "docx", "ppt": "pptx", "powerpoint": "pptx", "web": "网页",
+}
+
+
 def read_markdown(name):
     """
     读取 skills/<name>.md。禁止路径穿越。
@@ -454,8 +472,9 @@ def read_markdown(name):
     if not name or not str(name).strip():
         return None, "未指定流程名"
     base = Path(str(name).strip().replace("\\", "/")).name
-    if not base.endswith(".md"):
-        base = base + ".md"
+    if base.endswith(".md"):
+        base = base[:-3]
+    base = SKILL_ALIASES.get(base, base) + ".md"
     if not SKILLS_DIR.exists():
         return None, "未找到流程文件: {}".format(base)
     target = (SKILLS_DIR / base).resolve()

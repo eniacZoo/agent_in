@@ -2,7 +2,7 @@
 
 离线优先的命令行 Agent。当前版本 **4.0.0「潮汐」**。
 
-agent_in 在你指定的工作目录里接任务，通过 OpenAI 兼容接口调用大模型，由模型自己读写文件、执行命令、用 Python 处理表格和文档、打开本地网页截图验收，一直做到任务完成，或者停下来请你拍板。
+agent_in 在你指定的工作目录里接任务，通过 OpenAI 兼容接口调用大模型，由模型自己读写文件、执行命令、用 Python 处理表格和文档、上网查资料、打开自己做的网页点一遍验收，一直做到任务完成，或者停下来请你拍板。
 
 - 核心只用 Python 标准库；办公文档和建站要用的第三方包已经放在 `vendor/`，内网离线也能用
 - 适合两类工作：日常办公（Excel 拆分汇总、Word 周报、PPT、PDF 翻译）和轻量的代码编写（小工具、数据脚本、本地网页）
@@ -19,6 +19,8 @@ agent_in 在你指定的工作目录里接任务，通过 OpenAI 兼容接口调
 - **对思考模型友好**：思考链按预算回传；思考写满输出上限还没结果时自动降一档重试；空回复会提醒一次
 - **出错说人话，能自己恢复**：上下文超限时压缩后重试；鉴权、模型不存在、限流、服务端错误各有提示；流卡住、网络中断自动重试
 - **新的终端界面**：工具一行、结果一行；思考折叠成一行；等待和生成时有实时状态；回复渲染 Markdown，中文表格对齐；改文件显示带行号的 diff
+- **能上网了**：`web_search` 找资料，`web_fetch` 读正文（自动处理编码、压缩、跳转、代理，脚本生成的页面用系统 Edge 渲染，文件直接下载）；`preview_page` 能直接打开本地 html、等图表画完、按步骤点按钮填表单，并报告失败的网络请求
+- **随手可用**：`/dir` 随时切换工作目录；可选的 `install.ps1` 注册 `agent_tide` 命令，打开 PowerShell 就能用
 - **增量更新**：补丁包加 `update.py`，只替换改动到的文件，先备份，可回滚
 
 完整变更见 [CHANGELOG.md](CHANGELOG.md)。
@@ -64,6 +66,22 @@ python agent.py -V                                # 版本
 ```
 
 交互模式里直接输入任务回车；`/help` 看全部命令，`/quit` 退出。
+
+### 4. 可选：注册 agent_tide 命令
+
+不想每次 `cd` 到程序目录再敲 `python agent.py`，可以执行一次：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+之后打开**新的** PowerShell 窗口，在任何目录输入 `agent_tide`（参数和 `agent.py` 一样，如 `agent_tide -w D:\work\月报`）。脚本只改当前用户的设置，不需要管理员：
+
+- 设置用户环境变量 `AGENT_IN_HOME`（程序目录）和 `AGENT_IN_PYTHON`（找到的 Python，优先 3.14）
+- 生成 `bin\agent_tide.cmd` 并把 `bin\` 加进用户 PATH
+- 执行策略允许运行脚本时，再往 PowerShell 配置文件里加一个同名函数（避免 cmd 在 Ctrl+C 之后问「终止批处理操作吗」）
+
+可选参数：`-Python <python.exe 路径>` 指定解释器，`-Name tide` 换命令名，`-NoProfile` 不改配置文件，`-Uninstall` 全部撤销。
 
 ---
 
@@ -129,6 +147,7 @@ python agent.py -V                                # 版本
 | `/model 名称 [low\|medium\|xhigh]` | 切换模型或思考强度 |
 | `/provider 名称` | 切换配置里的接口 |
 | `/think fold\|stream\|off` | 思考显示：折叠 / 流式全文 / 不显示 |
+| `/dir [路径\|-]` | 查看 / 切换工作目录；支持相对路径、`~`、`%VAR%`，`/dir -` 切回上一个 |
 | `/new` | 开新会话 |
 | `/sessions`、`/resume 编号` | 最近会话、恢复会话 |
 | `/continue` | 任务被停下后，从交接摘要接着做 |
@@ -145,7 +164,7 @@ python agent.py -V                                # 版本
 
 ## 工具
 
-模型能用的工具固定为 12 个。新能力优先写成技能文件，不加工具。
+模型能用的工具固定为 14 个。新能力优先写成技能文件，不轻易加工具。
 
 | 工具 | 作用 |
 |------|------|
@@ -153,13 +172,28 @@ python agent.py -V                                # 版本
 | `write_file` | 新建、覆盖或追加文件；覆盖已有文件前会请你确认 |
 | `edit_file` | 精确替换，可一次提交多处，返回 diff |
 | `shell` | 执行命令（Windows 下是 PowerShell）；超过 15 秒自动转后台，不会被杀掉 |
-| `python` | 直接运行 Python 片段，自带 `vendor/` 里的包；脚本留在会话目录，可以接着改 |
+| `python` | 直接运行 Python 片段，自带 `vendor/` 里的包；脚本留在会话目录，改完用 `script=` 重跑 |
 | `job` | 查看后台任务的新输出，或停止它 |
 | `glob`、`grep` | 找文件、搜内容 |
 | `todo_write` | 多步任务的待办清单，压缩上下文后仍保留 |
 | `ask_user` | 需要你拍板时出选择题 |
 | `view_image` | 看图（模型支持视觉时） |
-| `preview_page` | 用系统 Edge 给本地网页截图（1440×900 与 390×844） |
+| `web_search` | 搜索网页，返回标题、地址、摘要（见下方[网页](#网页)） |
+| `web_fetch` | 读网页正文：标题、段落、列表、表格、编号链接；`render=true` 用 Edge 执行脚本后再读；文件自动下载 |
+| `preview_page` | 验收自己做的网页：本地 html 或 http 地址，等加载和图表画完，可按步骤点按钮、填表单，在 1440×900 与 390×844 截图，报告控制台错误和失败的请求 |
+
+### 网页
+
+- **读网页**：`web_fetch` 只做 GET，不登录。正文太长时只返回前一段，全文存进任务临时目录，模型会用 `read_file` 分段读。同一个网站连续两次连不上就跳过，提示换来源
+- **搜索**：没配置时用 Bing 网页结果兜底，并去掉和查询不相关的条目。Bing 对脚本访问常给出不稳定的结果，查不到时模型会直接打开已知的官方网站。要稳定的搜索，在 `agent_config.json` 里配置搜索 API：
+
+  ```json
+  "web": {"search_engine": "auto", "brave_api_key": "", "tavily_api_key": "", "searxng_url": ""}
+  ```
+
+  填了哪个就优先用哪个：[Brave Search API](https://brave.com/search/api/)、[Tavily](https://tavily.com/)（都要申请 key，额度以官网为准），或者内网自建的 [SearXNG](https://docs.searxng.org/)（需开启 json 输出）。DuckDuckGo、百度对脚本请求要人机验证，没有接入
+- **内网离线**：搜索和外网网页不可用，内网地址照常能读
+- **验收自己的网页**：静态页面直接给文件路径；有后端先起服务再给 `http://127.0.0.1:端口/`。页面用 `fetch()` 读同目录数据时，`file://` 会被浏览器拦截，需要起个本地服务
 
 ---
 
@@ -199,6 +233,7 @@ python agent.py -V                                # 版本
 | `max_retries` | `3` | 连接失败重试次数（指数退避） |
 | `rate_limit` | `0` | 同一模型两次请求的最小间隔秒数 |
 | `task_temp_ttl_days` | `7` | 临时目录多少天不用就清理 |
+| `web` | | 网页搜索设置：`search_engine`（`auto` / `bing` / `brave` / `tavily` / `searxng`）、`brave_api_key`、`tavily_api_key`、`searxng_url` |
 
 ### 接口字段（`providers.<名字>`）
 
@@ -219,6 +254,8 @@ python agent.py -V                                # 版本
 |------|------|
 | `AGENT_PROVIDER`、`CONTEXT_LIMIT`、`MAX_TOKENS`、`SAFE_MODE` | 对应配置项，优先级低于 `agent_config.json` |
 | `STREAM_STALL_SEC` | 模型流多少秒没有任何数据算卡住，默认 180 |
+| `AGENT_EDGE` | Edge（或 Chromium 系浏览器）的路径，找不到系统 Edge 时用 |
+| `AGENT_IN_HOME`、`AGENT_IN_PYTHON` | 由 `install.ps1` 设置；建站脚手架的 `start.bat` 也会用它们找 vendor 和 Python |
 | `LOG_LEVEL` | 日志级别 |
 
 优先级：命令行 > `agent_config.json` > 环境变量 > 内置默认。
@@ -229,7 +266,7 @@ python agent.py -V                                # 版本
 
 技能是文件，不是新工具，放在 `skills/`：
 
-- **流程技能**（`*.md`）：Excel、Word、PPT、PDF、网页、周报、翻译、数据拆分入库、数据管理系统、网页验收等。模型按需用 `read_file` 读取；你可以用 `/read-skill 名称` 查看
+- **流程技能**（`*.md`）：Excel、Word、PPT、PDF、网页（查资料、读网页、抓数据）、周报、翻译、数据拆分入库、数据管理系统、网页验收。模型按需用 `read_file` 读取；你可以用 `/read-skill 名称` 查看（旧名如 `读xlsx`、`excel` 也认）
 - **脚本技能**（`skills/<名字>/`）：由你用 `/use 名称 [参数]` 执行，首次执行前做静态扫描并请你确认
 - **建站脚手架**：`skills/templates/webapp/`（FastAPI + Vue 3 + ECharts，不需要构建）
 
@@ -299,10 +336,13 @@ agent_in/
 ├── loop.py             Agent 循环：请求模型 → 执行工具 → 回填结果
 ├── context.py          上下文：估算、思考回传、压缩
 ├── llm.py              OpenAI 兼容客户端：流式、工具调用、思考、错误分类
-├── tools.py            12 个工具
+├── tools.py            14 个工具
+├── web.py              读网页、搜索、Edge 渲染
+├── web_preview.py      preview_page 用的固定验收脚本
 ├── ui.py               终端界面
 ├── commands.py         斜杠命令
 ├── update.py           增量更新
+├── install.ps1         可选：注册 agent_tide 命令
 ├── version.py          版本号
 ├── config.py  providers.py  session.py  memory_manager.py  telemetry.py  todo.py  taskdir.py …
 ├── tool_guard.py  approval.py  audit.py  rules/        审批、审计与规则
@@ -312,7 +352,7 @@ agent_in/
 └── agent_config.example.json
 ```
 
-运行时生成、不进版本库的目录：`logs/`、`sessions/`、`usage/`、`memory/`、`temp/`、`backups/`、`updates/`。
+运行时生成、不进版本库的目录：`logs/`、`sessions/`、`usage/`、`memory/`、`temp/`、`backups/`、`updates/`、`bin/`。
 
 ---
 
@@ -332,6 +372,12 @@ agent_in/
 
 **读 xlsx / docx 时报 DLL 加载失败或导入失败？**
 `vendor/` 的原生扩展只适配 Python 3.14，请用 3.14 启动 `agent.py`。
+
+**输入 agent_tide 提示找不到命令？**
+要在运行 `install.ps1` **之后新开**的 PowerShell 窗口里用；Windows Terminal 里新开标签页仍找不到时，把整个终端关掉再开。
+
+**web_search 总是查不到？**
+没配置搜索 API 时只能用 Bing 网页结果，脚本访问时常不稳定。配置 Brave / Tavily / SearXNG 其中一个（见[网页](#网页)），或者直接把网址告诉它用 `web_fetch` 读。
 
 **任务停下来说"连续 N 轮无产出"？**
 这是防空转的保护。看一眼交接摘要，没问题就输入 `/continue` 接着做。

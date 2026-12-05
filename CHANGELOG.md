@@ -23,6 +23,18 @@
 - `context.py` 删去不再调用的旧滑窗 / 截断代码
 - 发布树整理：README 重写；CHANGELOG 移到根目录；开发期设计文档、测试与发布脚本不再放进仓库；示例配置加上 OpenRouter
 
+### 4.0.0 发布后补充（版本号不变）
+
+- `/dir [路径|-]`（别名 `/cd`）：会话中切换工作目录，支持相对路径、`~`、`%VAR%`、拖进来的带引号路径，`/dir -` 切回上一个。切换后提示模型旧的相对路径属于旧目录；脚本技能也跟着新目录跑
+- `install.ps1`（可选）：设置 `AGENT_IN_HOME` / `AGENT_IN_PYTHON`，生成 `bin\agent_tide.cmd` 并加进用户 PATH；执行策略允许时再往 PowerShell 配置文件加同名函数。不需要管理员，`-Uninstall` 撤销
+- 新工具 `web_fetch`：读网页正文（编码、gzip、跳转、系统代理），长页存全文供分段读；`render=true` 用系统 Edge 执行脚本；文件自动下载；`save_as` 走写文件审批；同一网站连续连不上就跳过
+- 新工具 `web_search`：配置了 Brave / Tavily / SearXNG 就用 API；否则 Bing 网页兜底并按相关性过滤，结果不相关如实报告
+- `preview_page`：可直接打开本地 html；等网络空闲和图表画完（`wait_ms`）；`actions` 按步骤点击、填写、选择、等待；返回可见文字、失败的网络请求和每一步的结果
+- `python` 工具加 `script=`：改完会话里的脚本直接重跑，不用重贴整段代码
+- 技能整理：去掉过时的「5 个工具」说法；脚本统一走 python 工具、笔记统一写任务临时目录；翻译和 Word / PPT 转 PDF 改用 PowerShell 调 Office（vendor 里没有 pywin32）；PDF 扫描件改为导出页内嵌图片；网页、网页验收按新工具重写；五个「读*.md」旧名文件合并删除，旧名照样能用
+- 建站脚手架 `start.bat`：中文提示不再乱码；按 `AGENT_IN_HOME`、`AGENT_IN_PYTHON` 找 vendor 和解释器
+- 修正：`/dir` 用法提示里的 f-string 在 Python 3.11 上是语法错误
+
 ## 3.4 — 2026-11-29
 
 Win10 控制台不再用相对上移重绘当前块，会话里的 python 脚本留到下次还在。
