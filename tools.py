@@ -361,7 +361,7 @@ BASE_TOOLS = [
         "type": "function",
         "function": {
             "name": "python",
-            "description": "Run a Python snippet directly (no shell quoting). Uses the current interpreter with vendor packages (openpyxl, pandas, docx, pptx...). The script stays in the task temp run/ directory until this task ends; edit that file instead of writing a new one. Print what you need to see; keep output small (summaries, not whole tables). Use save_as only for a script the user wants to keep.",
+            "description": "Run a Python snippet directly (no shell quoting). Uses the current interpreter with vendor packages (openpyxl, pandas, docx, pptx...). The script stays in this session's run/ directory; edit that file instead of writing a new one. Print what you need to see; keep output small (summaries, not whole tables). Use save_as only for a script the user wants to keep.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1391,11 +1391,11 @@ def _exec_shell(args, confirm_fn=None):
 
 
 def _script_keep_note(script):
-    return "\n脚本保留至本任务结束: {}。要改就 edit_file 这个文件，不要另写一份。".format(script)
+    return "\n脚本留在本会话: {}。要改就 edit_file 这个文件，不要另写一份。".format(script)
 
 
 def _exec_python(args):
-    """内联执行 Python。脚本留在任务目录，任务结束且没有未完成待办时再清理。"""
+    """内联执行 Python。脚本留在本会话的 run/，/clean now 或过期清理才删。"""
     code = args.get("code")
     if not isinstance(code, str) or not code.strip():
         return "Error: code required"

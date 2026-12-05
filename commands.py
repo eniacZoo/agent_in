@@ -336,7 +336,7 @@ def _cmd_provider(state, arg):
     print()
 
 
-# /model 短名 → provider。DeepSeek=default，办公 Qwen=office。
+# 常见短名。目标 provider 不在配置里时忽略，改认配置中的名字或模型 id。
 _MODEL_ALIASES = {
     "deepseek": "default",
     "ds": "default",
@@ -368,7 +368,7 @@ def _resolve_model_to_provider(arg):
     if not key:
         return None
     low = key.lower()
-    if low in _MODEL_ALIASES:
+    if low in _MODEL_ALIASES and _MODEL_ALIASES[low] in providers.get_all():
         return _MODEL_ALIASES[low]
     provs = providers.get_all()
     if key in provs:
@@ -406,15 +406,16 @@ def _cmd_model(state, arg):
         think = config.get("reasoning_effort", "low")
         print()
         print(f"   当前: {_c(cur, _C_GREEN)}  ({active})  think={think}")
-        print(f"   {_c('/model deepseek', _C_CYAN)}  — DeepSeek  {provs.get('default', {}).get('model', '')}")
-        print(f"   {_c('/model qwen [low|medium|xhigh]', _C_CYAN)}  — 办公 Qwen  {provs.get('office', {}).get('model', '')}")
-        print(f"   {_c('/model office2 [low|medium|xhigh]', _C_CYAN)}  — office2  {provs.get('office2', {}).get('model', '')}")
-        print(f"   {_c('/model home [low|medium|xhigh]', _C_CYAN)}  — 家里 Qwen（OpenRouter）  {provs.get('home', {}).get('model', '')}")
+        print(f"   思考强度: low | medium | xhigh")
+        for pname, pinfo in provs.items():
+            marker = " ←" if pname == active else ""
+            print(f"   {_c('/model ' + pname, _C_CYAN)}{marker}  — {pinfo.get('model', '')}")
         print()
         return
     target = _resolve_model_to_provider(provider_arg)
     if target is None:
-        print(f"  {_c(ui.ICO_FAIL + ' 未知模型，用 /model deepseek、/model qwen、/model office2 或 /model home', _C_RED)}")
+        names = "、".join(providers.list_names()) or "（无）"
+        print(f"  {_c(ui.ICO_FAIL + ' 未知模型。可用: ' + names, _C_RED)}")
         return
     _switch_to_provider(state, target)
 
@@ -567,7 +568,7 @@ def _cmd_clean(state, arg):
     res = taskdir.sweep(state.work_dir, ttl_days=ttl, protect=(state.sid,), dry_run=dry or flag == "list")
     n_cur, freed_cur = (0, 0)
     if flag == "now":
-        n_cur, freed_cur = taskdir.clean_task(state.work_dir, state.sid)
+        n_cur, freed_cur = taskdir.clean_task(state.work_dir, state.sid, keep_assets=False)
     verb = "可清理" if dry else "已清理"
     print(f"  {_c(verb, _C_GREEN)} 任务目录 {res['task_dirs']} 个，旧临时文件 {res['legacy']} 个，"
           f"{taskdir.fmt_bytes(res['bytes'] + freed_cur)}")

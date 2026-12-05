@@ -48,16 +48,6 @@ _DEFAULTS = {
             "api_key": "",
             "model": "deepseek-v4.1-flash-expires-on-0910",
         },
-        "office": {
-            "base_url": "http://118.4.78.6:8088/api/v1",
-            "api_key": "",
-            "model": "AngelOrDevil",
-        },
-        "office2": {
-            "base_url": "http://118.4.78.6:8088/api/v1",
-            "api_key": "",
-            "model": "szicbc-claw-01",
-        },
     },
 }
 
@@ -226,7 +216,7 @@ OUTPUT_MARGIN_TOKENS = 4096
 
 
 def profile_kind(name) -> str:
-    """office* 以及 kind=qwen 的 provider（如家里的 OpenRouter）用 Qwen 档；其余按 DeepSeek。"""
+    """名字以 office 开头，或 kind=qwen 的 provider 用 Qwen 档；其余按 DeepSeek。"""
     n = str(name or "")
     if n.lower().startswith("office"):
         return "qwen"

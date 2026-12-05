@@ -41,7 +41,7 @@ class Tracker:
 
     用法：
         tracker = Tracker("abc123")
-        tracker.add("AngelOrDevil", 5000, 300)  # 每轮 LLM 调用后
+        tracker.add("your-model", 5000, 300)  # 每轮 LLM 调用后
         print(tracker.session_total())
     """
 

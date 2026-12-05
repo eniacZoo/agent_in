@@ -1,38 +1,18 @@
 {
   "provider": "default",
   "safe_mode": true,
-  "max_tool_iterations": 80,
   "reasoning_effort": "low",
-  "compact_at_tokens": 40000,
-  "keep_recent_tokens": 20000,
   "providers": {
     "default": {
       "base_url": "https://api.deepseek.com",
       "api_key": "YOUR_API_KEY",
       "model": "deepseek-v4.1-flash-expires-on-0910"
     },
-    "office": {
-      "base_url": "http://127.0.0.1:8088/api/v1",
-      "api_key": "YOUR_OFFICE_KEY",
-      "model": "AngelOrDevil"
-    },
-    "office2": {
-      "base_url": "http://118.4.78.6:8088/api/v1",
-      "api_key": "YOUR_OFFICE2_KEY",
-      "model": "szicbc-claw-01"
-    },
-    "home": {
-      "base_url": "https://openrouter.ai/api/v1",
-      "api_key": "YOUR_OPENROUTER_KEY",
-      "model": "qwen/qwen3.8-27b",
-      "kind": "qwen",
-      "request": {
-        "reasoning": {"enabled": true},
-        "provider": {
-          "only": ["wafer"],
-          "allow_fallbacks": false
-        }
-      }
+    "local": {
+      "base_url": "http://127.0.0.1:8000/v1",
+      "api_key": "YOUR_API_KEY",
+      "model": "your-model-name",
+      "kind": "qwen"
     }
   }
 }

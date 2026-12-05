@@ -12,13 +12,16 @@ import shutil
 
 
 W = 58  # 框线宽度
-APP_VERSION = "3.3"  # 产品版本；vendor 为 CPython 3.14，页面验收用 preview_page
+APP_VERSION = "3.4"  # 产品版本；Win10 重绘用绝对光标，run/ 脚本留在本会话
 
 # ---------------------------------------------------------------------------
 # 环境变量（v3.0）
 # ---------------------------------------------------------------------------
 STREAM_CODE = os.environ.get("STREAM_CODE", "1") in ("1", "true", "yes")
 SPINNER_ENABLED = os.environ.get("SPINNER", "1") in ("1", "true", "yes")
+STREAM_DIFF = os.environ.get("STREAM_DIFF", "1") in ("1", "true", "yes")
+_REDRAW_SEC = 0.05
+_STDOUT_LOCK = threading.Lock()
 
 # ---------------------------------------------------------------------------
 # ANSI 颜色（Windows 10+ 原生支持 VT100）
@@ -38,7 +41,7 @@ def _enable_ansi():
 
     PowerShell 默认控制台代码页是 GBK(cp936)/cp950：
       - 非 BMP emoji 显示为方框，U+FE0F 甚至不在 GBK 中；
-      - 办公机字体通常也没有 emoji 字形，切 UTF-8 也救不了。
+      - 很多中文 Windows 字体也没有 emoji 字形，切 UTF-8 也救不了。
       - UI 因此只用 ASCII 标记。此处仍开 VT100，流重配 UTF-8 防管道崩溃。
     """
     if os.name == "nt":
@@ -47,7 +50,8 @@ def _enable_ansi():
             import ctypes
             k32 = ctypes.windll.kernel32
             ENABLE_VIRTUAL_TERMINAL = 0x0004
-            # 给 stdout / stderr / stdin 都开 VT100
+            # 只开 VT100。不要延迟换行：Win10 conhost 会把光标留在行尾，
+            # 下一次 print 从行中间接着写。
             for handle_id in (-11, -12, -10):
                 handle = k32.GetStdHandle(handle_id)
                 mode = ctypes.c_uint32()
@@ -61,6 +65,8 @@ def _enable_ansi():
     # 标准流重配为 UTF-8（重定向/管道环境下默认是 cp936，strict 编码遇 emoji 会崩）
     for stream in (sys.stdout, sys.stderr):
         try:
+            # 不要传 newline="\n"。Windows 上 print 必须仍能写成 \r\n，
+            # 否则光标不回行首，/model 这类普通输出会散到屏幕中间。
             stream.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             pass
@@ -85,7 +91,7 @@ C_BOLD = "\033[1m" if _USE_COLOR else ""
 C_ITALIC = "\033[3m" if _USE_COLOR else ""
 C_RESET = "\033[0m" if _USE_COLOR else ""
 
-# 办公机 GBK / 老字体没有 emoji 和盲文点阵，方块就是这个原因。
+# 中文 Windows 的 GBK 和老字体没有 emoji 和盲文点阵，方块就是这个原因。
 # 只用 ASCII，所有代码页都能显示。
 ICO_OK = "[+]"
 ICO_FAIL = "[x]"
@@ -291,17 +297,99 @@ def preview_edit(path, old_text, new_text, context_lines=2):
 # spinner 擦行是否可用 VT100 的 "清到行尾" 序列（需要 TTY）
 _VT_ERASE = sys.stdout.isatty()
 
+# 测试注入：(cursor_x, cursor_y, visible_rows, window_top)。None 表示走真控制台。
+_GEOM_OVERRIDE = None
+_MOVE_OVERRIDE = None
 
-def _disp_width(s):
-    """估算字符串在终端的显示宽度（东亚宽字符按 2 列）。"""
-    w = 0
-    for ch in s:
-        w += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
-    return w
+
+def _stdout_write(text):
+    with _STDOUT_LOCK:
+        sys.stdout.write(text)
+        sys.stdout.flush()
 
 
 def _ch_width(ch):
-    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    """Windows 中文控制台把 East Asian Ambiguous 画成 2 列。"""
+    kind = unicodedata.east_asian_width(ch)
+    if kind in ("W", "F"):
+        return 2
+    if kind == "A" and os.name == "nt":
+        return 2
+    return 1
+
+
+def _disp_width(s):
+    """估算字符串在终端的显示宽度（东亚宽字符按 2 列）。"""
+    return sum(_ch_width(ch) for ch in s)
+
+
+def display_wrap_width(columns):
+    """留出最后两列，避免写满行尾触发 conhost 立刻折行。"""
+    return max(int(columns) - 2, 4)
+
+
+def console_geom():
+    """(cursor_x, cursor_y, visible_rows, window_top)。拿不到则 None。"""
+    if _GEOM_OVERRIDE is not None:
+        return _GEOM_OVERRIDE
+    if os.name != "nt" or not sys.stdout.isatty():
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class COORD(ctypes.Structure):
+            _fields_ = [("X", wintypes.SHORT), ("Y", wintypes.SHORT)]
+
+        class SMALL_RECT(ctypes.Structure):
+            _fields_ = [
+                ("Left", wintypes.SHORT), ("Top", wintypes.SHORT),
+                ("Right", wintypes.SHORT), ("Bottom", wintypes.SHORT),
+            ]
+
+        class CSBI(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", COORD),
+                ("dwCursorPosition", COORD),
+                ("wAttributes", wintypes.WORD),
+                ("srWindow", SMALL_RECT),
+                ("dwMaximumWindowSize", COORD),
+            ]
+
+        k32 = ctypes.windll.kernel32
+        info = CSBI()
+        handle = k32.GetStdHandle(-11)
+        if not k32.GetConsoleScreenBufferInfo(handle, ctypes.byref(info)):
+            return None
+        visible = int(info.srWindow.Bottom) - int(info.srWindow.Top) + 1
+        return (
+            int(info.dwCursorPosition.X),
+            int(info.dwCursorPosition.Y),
+            visible,
+            int(info.srWindow.Top),
+        )
+    except Exception:
+        return None
+
+
+def move_console_cursor(x, y):
+    """把光标放回阶段开始时的缓冲区坐标。失败返回 False。"""
+    if _MOVE_OVERRIDE is not None:
+        return bool(_MOVE_OVERRIDE(x, y))
+    if os.name != "nt" or not sys.stdout.isatty():
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class COORD(ctypes.Structure):
+            _fields_ = [("X", wintypes.SHORT), ("Y", wintypes.SHORT)]
+
+        k32 = ctypes.windll.kernel32
+        handle = k32.GetStdHandle(-11)
+        return bool(k32.SetConsoleCursorPosition(handle, COORD(int(x), int(y))))
+    except Exception:
+        return False
 
 
 def wrap_display_lines(text, width):
@@ -366,22 +454,20 @@ class Spinner:
     # ---- 绘制 / 擦行 ----
     def _render(self, body):
         if _VT_ERASE:
-            sys.stdout.write("\r" + body + "\033[K")
+            _stdout_write("\r" + body + "\033[K")
         else:
             pad = max(self._last_width - _disp_width(body), 0)
-            sys.stdout.write("\r" + body + " " * pad)
+            _stdout_write("\r" + body + " " * pad)
         self._last_width = _disp_width(body)
-        sys.stdout.flush()
 
     def _erase_line(self):
         if self._last_width <= 0:
             return
         if _VT_ERASE:
-            sys.stdout.write("\r\033[K")
+            _stdout_write("\r\033[K")
         else:
-            sys.stdout.write("\r" + " " * self._last_width + "\r")
+            _stdout_write("\r" + " " * self._last_width + "\r")
         self._last_width = 0
-        sys.stdout.flush()
 
     # ---- 暂停 / 恢复（用户输入期间必须暂停）----
     def pause(self):
@@ -448,48 +534,135 @@ class StreamDisplay:
         self._phase_prefix = ""
         self._phase_text = ""
         self._phase_lines = []
-        self._diff = _VT_ERASE
-        self._wrap_width = None
+        self._diff_enabled = bool(_VT_ERASE and STREAM_DIFF)
+        self._diff = self._diff_enabled
+        self._overflow = False
+        self._anchor = None
+        self._painted_chars = 0
+        self._dirty = False
+        self._last_paint = 0.0
+        self._paint = False
 
     def _end_phase(self):
         """结束当前块，已打印内容留在滚动区。"""
         self._phase_prefix = ""
         self._phase_text = ""
         self._phase_lines = []
+        self._painted_chars = 0
+        self._dirty = False
+        self._last_paint = 0.0
+        self._anchor = None
+        self._paint = False
+        if self._overflow:
+            self._diff = self._diff_enabled
+            self._overflow = False
 
     def _begin_phase(self, prefix):
         self._phase_prefix = prefix
         self._phase_text = ""
         self._phase_lines = []
+        self._painted_chars = 0
+        self._dirty = False
+        self._last_paint = 0.0
+        self._paint = False
+        self._anchor = console_geom()
         if not self._diff:
-            print(prefix, end="", flush=True)
+            _stdout_write(prefix)
+            self._painted_chars = len(prefix)
+
+    def _style(self, text):
+        if self._paint and _USE_COLOR and text:
+            return f"{C_ITALIC}{C_GRAY}{text}{C_RESET}"
+        return text
+
+    def _emit(self, text):
+        if text:
+            _stdout_write(self._style(text))
+
+    def _visible_rows(self, geom):
+        if geom is not None:
+            return max(int(geom[2]), 1)
+        return max(shutil.get_terminal_size((80, 24)).lines, 1)
+
+    def _anchor_gone(self, geom):
+        return (
+            self._anchor is not None
+            and geom is not None
+            and self._anchor[1] < geom[3]
+        )
+
+    def _rewrite_absolute(self, lines):
+        """Windows：回到阶段起点重写，不发相对上移。"""
+        if self._anchor is None:
+            return False
+        if not move_console_cursor(self._anchor[0], self._anchor[1]):
+            return False
+        parts = []
+        for line in lines:
+            parts.append("\r\033[2K" + self._style(line) + "\n")
+        extra = max(len(self._phase_lines) - len(lines), 0)
+        for _ in range(extra):
+            parts.append("\r\033[2K\n")
+        _stdout_write("".join(parts))
+        if extra:
+            move_console_cursor(0, self._anchor[1] + len(lines))
+        self._phase_lines = list(lines)
+        self._painted_chars = len(self._phase_prefix) + len(self._phase_text)
+        return True
+
+    def _rewrite_relative(self, lines):
+        """非 Windows：短块仍用相对上移。块比窗口高时不走这里。"""
+        start = diff_line_index(self._phase_lines, lines) if self._phase_lines else 0
+        up = len(self._phase_lines) - start
+        parts = []
+        if self._phase_lines and up > 0:
+            parts.append(f"\033[{up}A")
+        for line in lines[start:]:
+            parts.append("\r\033[2K" + self._style(line) + "\n")
+        _stdout_write("".join(parts))
+        self._phase_lines = list(lines)
+        self._painted_chars = len(self._phase_prefix) + len(self._phase_text)
+        return True
+
+    def _rewrite(self, lines, geom):
+        if os.name == "nt":
+            return self._rewrite_absolute(lines)
+        if len(lines) > self._visible_rows(geom):
+            return False
+        return self._rewrite_relative(lines)
+
+    def _dump_unpainted(self, text):
+        rest = text[self._painted_chars:]
+        self._emit(rest)
+        self._painted_chars = len(text)
+        self._phase_lines = []
+
+    def _paint_now(self):
+        self._dirty = False
+        self._last_paint = time.monotonic()
+        text = self._phase_prefix + self._phase_text
+        columns = shutil.get_terminal_size((80, 24)).columns
+        lines = wrap_display_lines(text, display_wrap_width(columns))
+        geom = console_geom()
+        too_tall = len(lines) > self._visible_rows(geom)
+        if too_tall or self._anchor_gone(geom) or not self._rewrite(lines, geom):
+            self._dump_unpainted(text)
+            self._diff = False
+            self._overflow = True
 
     def _feed(self, content, paint=False):
+        self._paint = paint
         if not self._diff or Spinner._active is not None:
-            if paint and _USE_COLOR:
-                print(f"{C_ITALIC}{C_GRAY}{content}{C_RESET}", end="", flush=True)
-            else:
-                print(content, end="", flush=True)
+            self._emit(content)
             self._phase_text += content
+            self._painted_chars = len(self._phase_prefix) + len(self._phase_text)
             return
         self._phase_text += content
-        width = shutil.get_terminal_size((80, 24)).columns - 1
-        if self._wrap_width != width or not self._phase_lines:
-            new_lines = wrap_display_lines(self._phase_prefix + self._phase_text, width)
-            start = 0 if self._wrap_width != width else diff_line_index(self._phase_lines, new_lines)
-            self._wrap_width = width
-        else:
-            tail = wrap_display_lines(self._phase_lines[-1] + content, width)
-            new_lines = self._phase_lines[:-1] + tail
-            start = len(self._phase_lines) - 1
-        up = len(self._phase_lines) - start
-        if self._phase_lines and up > 0:
-            sys.stdout.write(f"\033[{up}A")
-        for line in new_lines[start:]:
-            body = f"{C_ITALIC}{C_GRAY}{line}{C_RESET}" if paint and _USE_COLOR else line
-            sys.stdout.write("\r" + body + "\033[K\n")
-        self._phase_lines = new_lines
-        sys.stdout.flush()
+        now = time.monotonic()
+        if self._last_paint and (now - self._last_paint) < _REDRAW_SEC:
+            self._dirty = True
+            return
+        self._paint_now()
 
     def handle(self, chunk):
         ctype = chunk["type"]
@@ -505,9 +678,7 @@ class StreamDisplay:
         elif ctype == "text":
             if not self._in_text:
                 if self._in_reasoning:
-                    if not self._diff:
-                        print()
-                    self._end_phase()
+                    self._close_phase()
                     self._in_reasoning = False
                 self._in_text = True
                 turn_sep("ai")
@@ -517,28 +688,30 @@ class StreamDisplay:
 
         elif ctype == "tool_call":
             if self._in_reasoning or self._in_text:
-                if not self._diff:
-                    print()
-                self._end_phase()
+                self._close_phase()
                 self._in_reasoning = False
                 self._in_text = False
             self._print_tool_call(chunk)
 
         elif ctype == "error":
             if self._in_reasoning or self._in_text:
-                if not self._diff:
-                    print()
-                self._end_phase()
+                self._close_phase()
                 self._in_reasoning = False
                 self._in_text = False
             err_icon = _color(ICO_ERR, C_RED)
             print(f"  {err_icon} {chunk['content']}")
 
+    def _close_phase(self):
+        """刷出节流里剩下的一帧，追加模式补一个换行。"""
+        if self._diff and self._dirty:
+            self._paint_now()
+        if not self._diff:
+            _stdout_write("\n")
+        self._end_phase()
+
     def finish(self):
         if self._in_reasoning or self._in_text:
-            if not self._diff:
-                print()
-            self._end_phase()
+            self._close_phase()
             self._in_reasoning = False
             self._in_text = False
         return self._text_buf.strip()
@@ -768,7 +941,7 @@ def print_help():
     print("     /fork [id]           — 把叶设到某条消息，下一句分叉")
     print("     /config              — 当前配置")
     print("     /provider [name]     — 切换 provider")
-    print("     /model [deepseek|qwen|office2|home] [low|medium|xhigh] — 切换模型 / 思考强度")
+    print("     /model [provider] [low|medium|xhigh] — 切换模型 / 思考强度")
     print("     /probe [force]       — 探测模型能力")
     print("     /memory              — 查看记忆")
     print("     /memory add <text>   — 追加记忆")
@@ -780,7 +953,7 @@ def print_help():
     print("     /del <name>          — 删除脚本 skill")
     print("     /logs [n]            — 最近日志")
     print("     /continue            — 从交接摘要接着做被打断的任务")
-    print("     /clean [list|now]    — 清理过期临时文件（now=连当前会话的临时文件）")
+    print("     /clean [list|now]    — 清理过期临时文件（now=连当前会话，含 run/ 脚本）")
     print("     /debug on|off|report — 长链路交互记录")
     print("     /paste               — 多行粘贴（单独一行 . 结束）")
     print("     /help                — 显示本帮助")

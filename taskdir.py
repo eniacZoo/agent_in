@@ -10,11 +10,11 @@ taskdir.py — 任务临时目录的生命周期（P4，叶子模块，仅 stdli
   task_notes.md  长任务笔记（原来共用的 temp/task_notes.md，现按任务隔离）
   jobs/          后台任务日志（P3）
   out/           被截断的大输出全文（P3）
-  run/           python 工具的脚本（任务结束且没有未完成待办时清理）
+  run/           python 工具的脚本（本会话保留；/clean now 或过期 sweep 才删）
 
 规则：
   * 每个会话一个目录；恢复会话沿用同一目录（session_id 不变）。
-  * 任务结束可列出"遗留文件"，默认清理（保留 KEEP_NAMES）。
+  * 回合结束默认清理（保留 KEEP_NAMES 和 run/）。
   * sweep(): 最后活动超过 ttl_days 的任务目录、旧版 temp/ 平铺文件一并清理；
     正在运行/恢复的会话（protect）不动。
 """
@@ -23,7 +23,9 @@ import shutil
 import time
 
 KEEP_NAMES = ("todo.json", "plan.md", "task_notes.md", ".active")
+ASSET_DIRS = ("run",)  # 会话资产：回合结束不删
 SUBDIRS = ("jobs", "out", "run")
+_SCRIPT_EXTS = (".py", ".ps1", ".bat", ".cmd")
 _SAFE_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
 
 
@@ -119,8 +121,41 @@ def leftovers(work_dir, session_id):
     return out
 
 
-def clean_task(work_dir, session_id, drop_all=False):
-    """清理任务目录遗留项（默认保留 KEEP_NAMES；drop_all=True 整个目录删除）。
+def list_run_scripts(work_dir, session_id, limit=20):
+    """run/ 里最近的脚本文件名，新的在前。不含正文。"""
+    d = os.path.join(task_dir(work_dir, session_id, create=False), "run")
+    if not os.path.isdir(d):
+        return []
+    found = []
+    for name in os.listdir(d):
+        if os.path.splitext(name)[1].lower() not in _SCRIPT_EXTS:
+            continue
+        path = os.path.join(d, name)
+        if not os.path.isfile(path):
+            continue
+        try:
+            mt = os.path.getmtime(path)
+        except OSError:
+            continue
+        found.append((mt, name))
+    found.sort(key=lambda item: item[0], reverse=True)
+    return [name for _, name in found[:limit]]
+
+
+def run_scripts_note(work_dir, session_id, limit=20):
+    """给系统提示用的脚本名清单。没有脚本时返回空串。"""
+    names = list_run_scripts(work_dir, session_id, limit=limit)
+    if not names:
+        return ""
+    lines = "\n".join("run/" + name for name in names)
+    return "\n本会话已有脚本（要改就 edit_file，不要另写一份）：\n" + lines
+
+
+def clean_task(work_dir, session_id, drop_all=False, keep_assets=True):
+    """清理任务目录遗留项（默认保留 KEEP_NAMES 和 run/）。
+
+    keep_assets=False 时连 run/ 一起删（/clean now）。
+    drop_all=True 整个目录删除。
     返回 (删除项数, 释放字节)。"""
     d = task_dir(work_dir, session_id, create=False)
     if not os.path.isdir(d):
@@ -132,6 +167,8 @@ def clean_task(work_dir, session_id, drop_all=False):
         return 1, freed
     for name in os.listdir(d):
         if name in KEEP_NAMES:
+            continue
+        if keep_assets and name in ASSET_DIRS:
             continue
         p = os.path.join(d, name)
         sz = _size_of(p)

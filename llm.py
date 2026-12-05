@@ -95,8 +95,8 @@ def _provider_request():
 
 
 def _attach_thinking(payload, think=None):
-    """办公 Qwen / office2 带上 enable_thinking + reasoning_effort。
-    带 request 的 provider（家里的 OpenRouter）改发 reasoning 与指定路由。
+    """名字以 office 开头的 provider 带上 enable_thinking 与 reasoning_effort。
+    配置了 request 的 provider 改为并入该对象。
     think=False：显式关闭思考（压缩摘要等不需要推理的调用）。"""
     extra = _provider_request()
     if extra is not None:
@@ -265,7 +265,7 @@ def chat(messages, tools=None, stream=True, model=None, max_tokens=None, images=
       model: 覆盖默认模型
       max_tokens: 覆盖默认 max_tokens
       images: base64 data URL 列表，拼接到最后一条 user message（v3.0 多模态）
-      think: False=显式关闭思考（仅对 office* provider 生效）；None=按 config
+      think: False=显式关闭思考；None=按 config
     结束时还会 yield {"type": "finish", "reason": "stop|length|tool_calls|..."}（P0）
     """
     model = model or MODEL

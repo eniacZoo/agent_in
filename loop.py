@@ -47,7 +47,7 @@ STALL_WARN_ROUNDS = 10
 CONTEXT_LIMIT = 196_000
 LAST_TOOL_ROUNDS = 0       # 最近一次 agent_loop 的工具轮次（/status）
 LAST_TELEMETRY = None      # 最近一次 agent_loop 的遥测（/status）
-REPEAT_STOP = 3            # 同一调用且同一结果出现这么多次就停
+REPEAT_STOP = 10           # 同一调用且同一结果出现这么多次就停
 ERROR_STREAK_STOP = 5      # 连续这么多次工具错误就停
 PROGRESS_EVERY = 50        # 每这么多轮打一行进度，不停下
 TODO_REMIND_EVERY = 15     # 每这么多轮把待办附在请求尾部
@@ -186,7 +186,16 @@ def counts_as_output(tool_name, path, ok, work_dir=None):
 
 def python_script_counts(result):
     """python 工具留下了任务脚本。"""
-    return "脚本保留至本任务结束" in (result or "")
+    return "留在本会话" in (result or "")
+
+
+def task_temp_section(work_dir, session_id):
+    """系统提示里的任务目录，附上本会话已有脚本名（不含正文）。"""
+    sid = session_id or "default"
+    d = taskdir.task_dir(work_dir, sid)
+    return ("\n\n## 本任务临时目录 task_temp\n" + d
+            + "\n探查脚本、笔记（task_notes.md）、大输出只放这里。交付文件不要写到这里。"
+            + taskdir.run_scripts_note(work_dir, sid))
 
 
 def _shell_mutates_temp(command, work_dir=None):
@@ -487,8 +496,7 @@ def agent_loop(messages, work_dir, session_id="", verbose=True, initial_images=N
     system_prompt += _OFFICE_DISCIPLINE
     system_prompt += ledger_block()
     _task_dir = taskdir.task_dir(work_dir, session_id or "default")
-    system_prompt += ("\n\n## 本任务临时目录 task_temp\n" + _task_dir
-                      + "\n探查脚本、笔记（task_notes.md）、大输出只放这里。交付文件不要写到这里。")
+    system_prompt += task_temp_section(work_dir, session_id or "default")
 
     memory_content, mem_chars = memory_manager.load()
     if memory_content.strip() and memory_content.strip() != "# Agent Memory":
@@ -612,7 +620,7 @@ def agent_loop(messages, work_dir, session_id="", verbose=True, initial_images=N
         return window
 
     def _finish_cleanup():
-        """任务真正做完（没有未完成待办）时停掉后台任务并清掉临时文件。"""
+        """待办都完成时停掉后台任务，并清掉本回合的临时文件。run/ 脚本留在本会话。"""
         if todo_mod.unfinished(todo_mod.load(_task_dir)):
             return
         tools.kill_all_jobs()

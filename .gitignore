@@ -28,3 +28,7 @@ Thumbs.db
 # 历史临时产物
 _tmp_*.jpg
 tmp_pptx_img/
+debug-*.log
+
+# 编辑器本机状态
+.cursor/
