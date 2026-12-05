@@ -129,8 +129,8 @@ def run_single(prompt, work_dir, model=None, image_paths=None, resume=None, sess
                     safe_mode=tools.SAFE_MODE, context_limit=loop.CONTEXT_LIMIT,
                     capability=llm.CAPABILITY, connected=True,
                     thinking=config.get("reasoning_effort", "low"))
-    ui.turn_header(1, sid)
-    print(f"  {ui.ICO_USER} {prompt}")
+    print(f"{ui.prompt_str()}{prompt}")
+    ui.turn_start(1, sid)
 
     user = {"role": "user", "content": prompt}
     session.stamp_missing([user], fallback_parent=leaf_id)
@@ -155,6 +155,9 @@ def run_single(prompt, work_dir, model=None, image_paths=None, resume=None, sess
         elapsed,
         rounds=loop.LAST_TOOL_ROUNDS,
         peak=loop.LAST_PEAK_PROMPT,
+        ctx_limit=loop.CONTEXT_LIMIT,
+        cache_rate=(loop.LAST_TELEMETRY.cache_rate if loop.LAST_TELEMETRY else None),
+        cost=loop.LAST_COST,
     )
     total_prompt = total_prompt_prev + pt
     total_completion = total_completion_prev + ct
@@ -251,7 +254,7 @@ def run_interactive(work_dir, model=None, resume=None, session_id=None, probe=No
 
     while True:
         try:
-            prompt = input(f"  {_c('>', _C_CYAN)} ")
+            prompt = input(ui.prompt_str())
         except (EOFError, KeyboardInterrupt):
             print()
             break
@@ -279,8 +282,7 @@ def run_interactive(work_dir, model=None, resume=None, session_id=None, probe=No
 
         state.turn += 1
         logger.info("turn_start", {"turn": state.turn, "session_id": state.sid})
-        ui.turn_header(state.turn, state.sid)
-        print(f"  {ui.ICO_USER} {prompt}")
+        ui.turn_start(state.turn, state.sid, prompt)
 
         turn_images = _encode_image_paths(vision.guess_image_files(prompt), work_dir)
         user = {"role": "user", "content": prompt}
@@ -323,6 +325,9 @@ def run_interactive(work_dir, model=None, resume=None, session_id=None, probe=No
             elapsed,
             rounds=loop.LAST_TOOL_ROUNDS,
             peak=loop.LAST_PEAK_PROMPT,
+            ctx_limit=loop.CONTEXT_LIMIT,
+            cache_rate=(loop.LAST_TELEMETRY.cache_rate if loop.LAST_TELEMETRY else None),
+            cost=loop.LAST_COST,
         )
         logger.info("turn_end", {"turn": state.turn, "session_id": state.sid,
                                   "prompt_tokens": pt, "completion_tokens": ct,
@@ -344,7 +349,7 @@ def run_interactive(work_dir, model=None, resume=None, session_id=None, probe=No
 def main():
     """解析 CLI，接线 config → providers → WORK_DIR/SAFE_MODE，再进单次或交互。"""
     parser = argparse.ArgumentParser(
-        description="agent_in {} — Minimal CLI Agent".format(ui.APP_VERSION),
+        description="agent_in {} — 离线命令行 Agent".format(ui.version.display()),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
@@ -374,7 +379,7 @@ Examples:
     parser.add_argument("--probe", action="store_true", default=False,
                         help="启动时强制重探模型能力（H4，忽略缓存）")
     parser.add_argument("-V", "--version", action="version",
-                        version="agent_in {}".format(ui.APP_VERSION))
+                        version="agent_in {}".format(ui.version.display()))
 
     args = parser.parse_args()
 

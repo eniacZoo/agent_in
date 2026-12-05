@@ -51,7 +51,9 @@ CONSECUTIVE_FAILURE_THRESHOLD = 3
 CAPABILITY: dict = {}
 CONNECTED = False
 LAST_TTFB_MS = 0
-STREAM_STALL_SEC = 60
+# 响应头到了之后，流超过这么久没有任何字节（含 SSE 心跳注释）就判定卡住。
+# 本地大模型长 prefill 也只在首包前，首包前仍按 TIMEOUT。
+STREAM_STALL_SEC = int(os.environ.get("STREAM_STALL_SEC", "180"))
 
 
 # ---------------------------------------------------------------------------
@@ -94,10 +96,25 @@ def _provider_request():
     return extra if isinstance(extra, dict) and extra else None
 
 
-def _attach_thinking(payload, think=None):
+_OPENROUTER_EFFORT = {"low": "low", "medium": "medium", "xhigh": "high"}
+
+
+def lower_effort(effort):
+    """思考强度降一档：xhigh → medium → low；已经是 low 返回 None。"""
+    order = list(REASONING_EFFORTS)
+    if effort not in order:
+        return None
+    i = order.index(effort)
+    return order[i - 1] if i > 0 else None
+
+
+def _attach_thinking(payload, think=None, effort=None):
     """名字以 office 开头的 provider 带上 enable_thinking 与 reasoning_effort。
     配置了 request 的 provider 改为并入该对象。
-    think=False：显式关闭思考（压缩摘要等不需要推理的调用）。"""
+    think=False：显式关闭思考（压缩摘要等不需要推理的调用）。
+    effort：本次请求临时覆盖思考强度（low / medium / xhigh），None 按配置。"""
+    if effort not in REASONING_EFFORTS:
+        effort = _thinking_effort()
     extra = _provider_request()
     if extra is not None:
         import copy
@@ -111,9 +128,7 @@ def _attach_thinking(payload, think=None):
             reasoning.pop("effort", None)
         else:
             reasoning.setdefault("enabled", True)
-            effort = _thinking_effort()
-            if effort in ("medium", "xhigh"):
-                reasoning["effort"] = "high" if effort == "xhigh" else effort
+            reasoning["effort"] = _OPENROUTER_EFFORT.get(effort, "low")
         payload.update(body)
         return
     if not str(providers.get_active_name() or "").startswith("office"):
@@ -122,7 +137,7 @@ def _attach_thinking(payload, think=None):
         payload["enable_thinking"] = False
         return
     payload["enable_thinking"] = True
-    payload["reasoning_effort"] = _thinking_effort()
+    payload["reasoning_effort"] = effort
 
 
 def _merge_reasoning_details(acc, incoming):
@@ -215,15 +230,18 @@ _API_MSG_KEYS = {"role", "content", "name", "tool_calls", "tool_call_id"}
 
 def _sanitize_messages(messages):
     """只保留 API 字段。本地审计字段（reasoning_content 等）不进 payload。
-    例外：消息带 _keep_reasoning=True（当前回合内的 assistant，由 loop 按 keep_turn_reasoning 标记）
-    时保留 reasoning_content 回传，让模型接着自己的思路往下走。"""
+    例外：消息带 _keep_reasoning=True（当前回合内的 assistant，由 context.mark_turn_reasoning 按预算标记）
+    时回传思考，让模型接着自己的思路往下走。_reasoning_send 是超预算时的首尾节选，按纯文本回传。"""
     out = []
     for m in messages:
         d = {k: v for k, v in m.items() if k in _API_MSG_KEYS}
-        if m.get("_keep_reasoning") and m.get("reasoning_details"):
-            d["reasoning_details"] = m["reasoning_details"]
-        elif m.get("_keep_reasoning") and m.get("reasoning_content"):
-            d["reasoning_content"] = m["reasoning_content"]
+        if m.get("_keep_reasoning"):
+            if m.get("_reasoning_send"):
+                d["reasoning_content"] = m["_reasoning_send"]
+            elif m.get("reasoning_details"):
+                d["reasoning_details"] = m["reasoning_details"]
+            elif m.get("reasoning_content"):
+                d["reasoning_content"] = m["reasoning_content"]
         out.append(d)
     return out
 
@@ -246,7 +264,8 @@ def parse_tool_args(args_str):
     return args, False
 
 
-def chat(messages, tools=None, stream=True, model=None, max_tokens=None, images=None, think=None):
+def chat(messages, tools=None, stream=True, model=None, max_tokens=None, images=None, think=None,
+         effort=None):
     """
     调用 LLM，返回 generator，逐块 yield Chunk dict。
 
@@ -266,7 +285,10 @@ def chat(messages, tools=None, stream=True, model=None, max_tokens=None, images=
       max_tokens: 覆盖默认 max_tokens
       images: base64 data URL 列表，拼接到最后一条 user message（v3.0 多模态）
       think: False=显式关闭思考；None=按 config
+      effort: 本次请求临时覆盖思考强度（low / medium / xhigh）
     结束时还会 yield {"type": "finish", "reason": "stop|length|tool_calls|..."}（P0）
+    error chunk 带 kind：context_overflow（可带 limit）/ auth / not_found / rate_limit /
+      bad_request / server / connection / stall / stream / credit
     """
     model = model or MODEL
     max_tokens = max_tokens or MAX_TOKENS
@@ -294,7 +316,7 @@ def chat(messages, tools=None, stream=True, model=None, max_tokens=None, images=
     if tools:
         payload["tools"] = tools
         payload["tool_choice"] = "auto"
-    _attach_thinking(payload, think=think)
+    _attach_thinking(payload, think=think, effort=effort)
 
     req = urllib.request.Request(
         f"{BASE_URL}/chat/completions",
@@ -426,15 +448,101 @@ def _open_with_retry(req, on_429=None):
     # 重试用尽 / 不可重试
     consecutive_failures += 1
     if last_code is not None:
-        logger.error("llm_error", {"status": last_code, "error": last_body[:200]})
+        logger.error("llm_error", {"status": last_code, "error": last_body[:300]})
     else:
-        logger.error("llm_error", {"error": last_body[:200]})
-    if last_code == 402:
-        err_chunk = {"type": "error", "content": _credit_fail_text(last_body)}
-    else:
-        err_chunk = {"type": "error", "content": connection_fail_text()}
+        logger.error("llm_error", {"error": last_body[:300]})
     _check_consecutive_failures()
-    return None, err_chunk
+    return None, classify_error(last_code, last_body)
+
+
+# ---------------------------------------------------------------------------
+# 错误分类：不同错误给不同提示，超限交给 loop 压缩后重试
+# ---------------------------------------------------------------------------
+import re as _re
+
+_OVERFLOW_PAT = _re.compile(
+    r"maximum context length|context[ _]length|context window|too many tokens|"
+    r"prompt is too long|input is too long|reduce the length|exceeds? the (?:model'?s? )?(?:max|context)",
+    _re.IGNORECASE,
+)
+# 各家写法：OpenAI/DeepSeek/vLLM "maximum context length is N"；vLLM/上游 "max_model_len=N"；
+# 其他 "context window of N" / "context length is N"
+_LIMIT_PAT = _re.compile(
+    r"(?:maximum context length (?:is|of)|max_model_len\s*[=:]\s*|context (?:window|length) (?:is|of))\s*(\d+)",
+    _re.IGNORECASE,
+)
+
+
+def _error_message(body):
+    """从错误正文里取可读信息：OpenAI/OpenRouter 的 error.message，否则原文前 300 字。"""
+    text = body or ""
+    try:
+        obj = json.loads(text)
+    except (ValueError, TypeError):
+        return text.strip()[:300]
+    if isinstance(obj, dict):
+        err = obj.get("error", obj)
+        if isinstance(err, dict):
+            msg = err.get("message") or err.get("msg") or ""
+            raw = (err.get("metadata") or {}).get("raw") if isinstance(err.get("metadata"), dict) else None
+            if raw and isinstance(raw, str) and raw not in msg:
+                msg = f"{msg} | {raw}"
+            if msg:
+                return str(msg)[:300]
+        elif isinstance(err, str):
+            return err[:300]
+    return text.strip()[:300]
+
+
+def is_overflow_text(text):
+    return bool(_OVERFLOW_PAT.search(text or ""))
+
+
+def overflow_limit(text):
+    m = _LIMIT_PAT.search(text or "")
+    if not m:
+        return None
+    try:
+        v = int(m.group(1))
+    except ValueError:
+        return None
+    return v if 1000 <= v <= 100_000_000 else None
+
+
+def classify_error(code, body, mid_stream=False):
+    """把 HTTP 状态码 / 错误正文 / 异常文本归成带 kind 的 error chunk。"""
+    msg = _error_message(body)
+    name = providers.get_active_name()
+    if code == 402:
+        return {"type": "error", "kind": "credit", "content": _credit_fail_text(body)}
+    if is_overflow_text(body) and (code is None or 400 <= int(code) < 500 or mid_stream):
+        lim = overflow_limit(body)
+        return {"type": "error", "kind": "context_overflow", "limit": lim,
+                "content": "上下文超出模型上限" + (f"（{lim}）" if lim else "") + f"：{msg}"}
+    if code in (401, 403):
+        return {"type": "error", "kind": "auth",
+                "content": f"鉴权失败（{code}）：{msg}。检查 [{name}] 的 api_key"}
+    if code == 404:
+        return {"type": "error", "kind": "not_found",
+                "content": f"模型或接口不存在（404）：{msg}。检查 [{name}] 的 base_url 和 model"}
+    if code == 429:
+        return {"type": "error", "kind": "rate_limit", "content": f"请求过于频繁或额度用尽（429）：{msg}"}
+    if code is not None and 400 <= int(code) < 500:
+        return {"type": "error", "kind": "bad_request", "content": f"请求被拒绝（{code}）：{msg}"}
+    if code is not None and int(code) >= 500:
+        return {"type": "error", "kind": "server", "content": f"服务端错误（{code}）：{msg}"}
+    if mid_stream:
+        return {"type": "error", "kind": "stream", "content": f"模型流中断：{msg or '连接断开'}"}
+    return {"type": "error", "kind": "connection", "content": connection_fail_text()}
+
+
+def _set_read_timeout(resp, seconds):
+    """拿到响应头后，把读超时改成 seconds：流超过这么久没有任何字节就算卡住。"""
+    try:
+        resp.fp.raw._sock.settimeout(seconds)
+        return True
+    except Exception:
+        return False
 
 
 def _chat_non_stream(req, on_429=None):
@@ -453,7 +561,7 @@ def _chat_non_stream(req, on_429=None):
         consecutive_failures += 1
         logger.error("llm_error", {"error": str(e)[:200]})
         _check_consecutive_failures()
-        yield {"type": "error", "content": connection_fail_text()}
+        yield classify_error(None, f"{type(e).__name__}: {e}", mid_stream=True)
         return
 
     logger.info("llm_response", {
@@ -521,15 +629,13 @@ def _chat_stream(req, on_429=None):
 
     stream_ok = True
     finish = ""
-    last_chunk_t = time.time()
+    first_line = True
     try:
         with resp:
             for raw in resp:
-                now = time.time()
-                idle = now - last_chunk_t
-                if idle >= STREAM_STALL_SEC:
-                    logger.warn("stream_stall", {"idle_s": round(idle, 1)})
-                last_chunk_t = now
+                if first_line:
+                    first_line = False
+                    _set_read_timeout(resp, STREAM_STALL_SEC)
                 line = raw.decode("utf-8", "replace").strip()
                 if not line.startswith("data:"):
                     continue
@@ -540,6 +646,17 @@ def _chat_stream(req, on_429=None):
                     obj = json.loads(data_str)
                 except json.JSONDecodeError:
                     continue
+
+                # --- 流中错误（OpenRouter 等会在 SSE 里发 {"error": {...}}）---
+                if obj.get("error"):
+                    err = obj["error"]
+                    body = json.dumps({"error": err}, ensure_ascii=False)
+                    code = err.get("code") if isinstance(err, dict) else None
+                    code = code if isinstance(code, int) else None
+                    logger.error("llm_error", {"error": body[:300], "mid_stream": True})
+                    consecutive_failures += 1
+                    yield classify_error(code, body, mid_stream=True)
+                    return
 
                 # --- usage（通常在最后一个 chunk）---
                 if obj.get("usage"):
@@ -585,6 +702,7 @@ def _chat_stream(req, on_429=None):
                             "id": tc.get("id", ""),
                             "name": "",
                             "args_parts": [],
+                            "chars": 0,
                         }
                     # 首次可能带 id
                     if tc.get("id"):
@@ -594,14 +712,23 @@ def _chat_stream(req, on_429=None):
                         pending_tool_calls[idx]["name"] = fn["name"]
                     if fn.get("arguments"):
                         pending_tool_calls[idx]["args_parts"].append(fn["arguments"])
+                        pending_tool_calls[idx]["chars"] += len(fn["arguments"])
+                    # 参数还在生成：让界面显示进度（大文件 write_file 时不再像卡住）
+                    yield {"type": "tool_progress", "index": idx,
+                           "name": pending_tool_calls[idx]["name"],
+                           "chars": pending_tool_calls[idx]["chars"]}
 
     except Exception as e:
-        # 流读取阶段失败（陷阱 B：可能已 yield 内容）→ 不重试，记 llm_error
+        # 流读取阶段失败（陷阱 B：可能已 yield 内容）→ 这里不重试，交给 loop 决定是否重做本轮
         stream_ok = False
         consecutive_failures += 1
         logger.error("llm_error", {"error": str(e)[:200], "mid_stream": True})
         _check_consecutive_failures()
-        yield {"type": "error", "content": connection_fail_text()}
+        if isinstance(e, TimeoutError) or "timed out" in str(e).lower():
+            yield {"type": "error", "kind": "stall",
+                   "content": f"模型流超过 {STREAM_STALL_SEC} 秒没有新数据"}
+        else:
+            yield classify_error(None, f"{type(e).__name__}: {e}", mid_stream=True)
 
     if not stream_ok:
         return

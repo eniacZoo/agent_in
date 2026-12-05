@@ -53,6 +53,7 @@ PROGRESS_EVERY = 50        # 每这么多轮打一行进度，不停下
 TODO_REMIND_EVERY = 15     # 每这么多轮把待办附在请求尾部
 LAST_PROMPT_TOKENS = 0     # 最近一次 LLM 请求的 prompt tokens（上下文占用）
 LAST_PEAK_PROMPT = 0       # 本回合单次 prompt 峰值
+LAST_COST = 0.0            # 本回合花费（接口 usage 里带 cost 时，如 OpenRouter）
 TURN_LEDGER = []            # 本会话已完成的关键操作，跨回合保留
 LEDGER_MAX_LINES = 40
 LEDGER_LINE_MAX = 120
@@ -96,6 +97,16 @@ _C_RED = ui.C_RED
 
 def _c(text, color):
     return f"{color}{text}{ui.C_RESET}"
+
+
+class _QuietDisplay:
+    """verbose=False 时的空显示。"""
+
+    def handle(self, chunk):
+        pass
+
+    def finish(self):
+        return ""
 
 
 def ledger_add(line):
@@ -221,6 +232,18 @@ def _product_paths_in_text(text):
         if p:
             out.append(p)
     return out
+
+
+def _read_stamp(path, work_dir=None):
+    """read_file 缓存的有效性标记：(mtime_ns, size)。文件不存在返回 None。"""
+    _, rp = _resolved_tool_path(path, work_dir)
+    if not rp:
+        return None
+    try:
+        st = os.stat(rp)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
 
 
 def _file_mtime(path):
@@ -388,13 +411,12 @@ def _check_context(used_tokens):
         _context_warned_90 = True
         _context_warned_70 = True
         logger.error("context_overflow", {"used_tokens": used_tokens, "limit": CONTEXT_LIMIT, "percent": int(percent)})
-        _ctx_overflow_msg = f'{ui.ICO_ERR} 上下文即将用尽（{percent:.0f}%，{ui.fmt_tokens(used_tokens)}/{ui.fmt_tokens(CONTEXT_LIMIT)}），建议 /new'
-        print(f"    {ui._color(_ctx_overflow_msg, ui.C_RED)}")
+        ui.print_error(f"上下文即将用尽（{percent:.0f}%，{ui.fmt_tokens(used_tokens)}/{ui.fmt_tokens(CONTEXT_LIMIT)}），"
+                       "接下来会自动压缩；也可以 /new")
     elif percent > 70 and not _context_warned_70:
         _context_warned_70 = True
         logger.warn("context_warning", {"used_tokens": used_tokens, "limit": CONTEXT_LIMIT, "percent": int(percent)})
-        _ctx_warn_msg = f'{ui.ICO_WARN} 上下文已用 {percent:.0f}%（{ui.fmt_tokens(used_tokens)}/{ui.fmt_tokens(CONTEXT_LIMIT)}）'
-        print(f"    {ui._color(_ctx_warn_msg, ui.C_YELLOW)}")
+        ui.print_note(f"上下文已用 {percent:.0f}%（{ui.fmt_tokens(used_tokens)}/{ui.fmt_tokens(CONTEXT_LIMIT)}）")
 
 
 # ---------------------------------------------------------------------------
@@ -482,8 +504,9 @@ def agent_loop(messages, work_dir, session_id="", verbose=True, initial_images=N
         (最终回复文本, prompt tokens, completion tokens, 耗时秒, full_messages)
         full_messages = [system] + transcript（未裁剪）。Ctrl-C 中止时文本为「[已中止]」。
     """
-    global LAST_PROMPT_TOKENS, LAST_PEAK_PROMPT, LAST_TELEMETRY
+    global LAST_PROMPT_TOKENS, LAST_PEAK_PROMPT, LAST_TELEMETRY, CONTEXT_LIMIT, LAST_COST
     LAST_PEAK_PROMPT = 0
+    LAST_COST = 0.0
     _saved_tel = {}
     if session_id:
         _saved_tel = (session.read_meta(session_id).get("telemetry") or {})
@@ -527,6 +550,15 @@ def agent_loop(messages, work_dir, session_id="", verbose=True, initial_images=N
     stop_reason = ""
     last_todo_key = None
     idle_rounds = 0
+    # 估算锚点：上一次请求的真实 prompt_tokens、当时窗口长度（不含尾部提醒）、当时生效的压缩 marker
+    anchor = {"tokens": 0, "wlen": 0, "marker": None}
+    # 粗估 → 真实 token 的校准系数。Qwen 把数字逐位切分，数字多的表格粗估会偏低一倍多
+    calib = {"k": 1.0, "noop_est": 0}
+    force_compact = False       # 下一轮请求前强制压缩（超限后被动压缩）
+    overflow_retries = 0
+    stream_retries = 0
+    effort_override = None      # 思考撞上输出上限后，本回合剩余请求降档
+    empty_nudges = 0
 
     if debug.ENABLED and messages:
         last = messages[-1]
@@ -584,40 +616,86 @@ def agent_loop(messages, work_dir, session_id="", verbose=True, initial_images=N
         transcript.append({"role": "assistant", "content": final_text})
         _save_mid()
 
-    def _build_window():
-        """append-only 窗口；超过输入预算才做一次结构化压缩。"""
-        session.stamp_missing(transcript)
+    def _profile():
         prof = config.profile_for(providers.get_active_name())
         prof["context_limit"] = CONTEXT_LIMIT
-        trigger = config.compact_trigger(prof)
+        return prof
+
+    def _marker_id():
+        mk, _live = context.live_slice(transcript)
+        return mk.get("id") if mk else None
+
+    def _marked_window(prof):
         window = context.derive_window(transcript, system_prompt)
-        est = context.estimate_tokens(window)
-        if est >= trigger and config.get("auto_summarize", True):
-            marker, info = context.compact(
-                transcript, llm.chat, int(prof.get("keep_recent_tokens") or 24000))
+        if prof.get("keep_turn_reasoning"):
+            budget = prof.get("keep_reasoning_chars")
+            context.mark_turn_reasoning(
+                window, context.REASONING_KEEP_CHARS if budget is None else int(budget))
+        return window
+
+    def _estimate(window):
+        """有锚点就用「上次真实 prompt_tokens + 新增消息粗估 × 校准」，否则「全量粗估 × 校准」。"""
+        k = calib["k"]
+        if anchor["tokens"] and anchor["marker"] == _marker_id() and anchor["wlen"] <= len(window):
+            return int(anchor["tokens"] + context.estimate_tokens(window[anchor["wlen"]:]) * k)
+        return int(context.estimate_tokens(window) * k)
+
+    def _scaled(info):
+        k = calib["k"]
+        out = dict(info or {})
+        for key in ("before", "after", "kept_tokens"):
+            if isinstance(out.get(key), (int, float)):
+                out[key] = int(out[key] * k)
+        return out
+
+    def _build_window(force=False):
+        """
+        append-only 窗口；估算到阈值（或 force）才压缩一次。
+        返回 (window, base_len)：base_len 是尾部提醒之前的长度，记锚点用。
+        """
+        session.stamp_missing(transcript)
+        prof = _profile()
+        budget = config.input_budget(prof)
+        trigger = config.compact_trigger(prof)
+        window = _marked_window(prof)
+        est = _estimate(window)
+        compacted = False
+        # 上次压不动时，估算再涨一截才重试，免得每轮都白算一次
+        retry_ok = est > calib["noop_est"] + budget * 0.1
+        if (force or (est >= trigger and retry_ok)) and config.get("auto_summarize", True):
+            keep = min(int(prof.get("keep_recent_tokens") or 24000), max(int(budget * 0.35), 2000))
+            keep_heur = max(int(keep / max(calib["k"], 0.1)), 1000)
+            # 原窗口摘要只需要「窗口 + 摘要输出」放得进真实上限；超限后的被动压缩不能再原样发窗口
+            in_place = None if (force or est + 8192 >= CONTEXT_LIMIT) else window
+            spin_text = f"压缩上下文（约 {ui.fmt_tokens(est)} / 预算 {ui.fmt_tokens(budget)}）"
+            if verbose and ui.SPINNER_ENABLED:
+                with ui.Spinner(spin_text, delay=0.3):
+                    marker, info = context.compact(transcript, llm.chat, keep_heur,
+                                                   window=in_place, tools=tools.TOOLS, force=force)
+            else:
+                marker, info = context.compact(transcript, llm.chat, keep_heur,
+                                               window=in_place, tools=tools.TOOLS, force=force)
             if marker is not None:
                 session.stamp_missing([marker], fallback_parent=transcript[-1].get("id") if transcript else None)
                 transcript.append(marker)
                 tel.add("compactions")
-                logger.info("context_compact", info or {})
+                info = _scaled(info)
+                logger.info("context_compact", info)
                 if verbose:
-                    print(f"    {_c(f'{ui.ICO_FILE} 上下文压缩: {info}', _C_GRAY)}")
-                window = context.derive_window(transcript, system_prompt)
-        if tool_iterations and tool_iterations % TODO_REMIND_EVERY == 0:
+                    ui.print_compaction(info)
+                window = _marked_window(prof)
+                compacted = True
+                calib["noop_est"] = 0
+            else:
+                calib["noop_est"] = est
+                if verbose:
+                    ui.print_note(f"上下文约 {ui.fmt_tokens(est)}，暂时没有可压缩的内容")
+        base_len = len(window)
+        if compacted or (tool_iterations and tool_iterations % TODO_REMIND_EVERY == 0):
             rem = todo_mod.reminder(todo_mod.load(_task_dir), os.path.join(_task_dir, "plan.md"))
             if rem:
-                window.append({"role": "user", "content": rem})
-        if prof.get("keep_turn_reasoning"):
-            last_user = 0
-            for i, m in enumerate(window):
-                if m.get("role") == "user" and m.get("name") not in ("context_summary", context.COMPACT_MARK):
-                    last_user = i
-            for m in window[last_user + 1:]:
-                if m.get("role") == "assistant" and (
-                    m.get("reasoning_content") or m.get("reasoning_details")
-                ):
-                    m["_keep_reasoning"] = True
-        return window
+                window.append({"role": "user", "name": context.NOTE_NAME, "content": rem})
+        return window, base_len
 
     def _finish_cleanup():
         """待办都完成时停掉后台任务，并清掉本回合的临时文件。run/ 脚本留在本会话。"""
@@ -626,7 +704,7 @@ def agent_loop(messages, work_dir, session_id="", verbose=True, initial_images=N
         tools.kill_all_jobs()
         n, freed = taskdir.clean_task(work_dir, session_id or "default")
         if n and verbose:
-            print(f"    {_c('已清理临时文件 ' + str(n) + ' 项，释放 ' + taskdir.fmt_bytes(freed), _C_GRAY)}")
+            ui.print_note(f"已清理临时文件 {n} 项，释放 {taskdir.fmt_bytes(freed)}")
 
     while tool_iterations < MAX_TOOL_ITERATIONS:
         t0 = time.time()
@@ -637,25 +715,29 @@ def agent_loop(messages, work_dir, session_id="", verbose=True, initial_images=N
             initial_images = None
         pending_imgs.extend(tools.drain_pending_images())
 
-        if verbose and tool_iterations > 0:
-            ui.turn_sep(
-                f"round {tool_iterations}/{MAX_TOOL_ITERATIONS}"
-                f" | last {ui.fmt_tokens(LAST_PROMPT_TOKENS)}"
-                f" | cum {ui.fmt_tokens(total_prompt)}"
-                f" | 产出 {_writes_this_turn}"
-            )
-
-        disp = ui.StreamDisplay(show_reasoning=SHOW_REASONING)
         text_parts = []
         tool_calls = []
         reasoning_parts = []
         reasoning_details = None
         finish_reason = ""
 
-        window = _build_window()
+        window, base_len = _build_window(force=force_compact)
+        force_compact = False
+        req_marker = _marker_id()
+        req_heur = context.estimate_tokens(window)
+        err_chunk = None
+
+        status = ""
+        if tool_iterations > 0:
+            status = (f"第 {tool_iterations} 轮 · 上下文 {ui.fmt_tokens(LAST_PROMPT_TOKENS)}"
+                      f"/{ui.fmt_tokens(CONTEXT_LIMIT)}")
+            if _writes_this_turn:
+                status += f" · 产出 {_writes_this_turn}"
+        disp = ui.StreamDisplay(show_reasoning=SHOW_REASONING, status=status) if verbose else _QuietDisplay()
 
         try:
-            for chunk in llm.chat(window, tools=tools.TOOLS, images=pending_imgs or None):
+            for chunk in llm.chat(window, tools=tools.TOOLS, images=pending_imgs or None,
+                                  effort=effort_override):
                 ctype = chunk["type"]
 
                 if ctype in ("reasoning", "text"):
@@ -669,14 +751,21 @@ def agent_loop(messages, work_dir, session_id="", verbose=True, initial_images=N
                 elif ctype == "tool_call":
                     tool_calls.append(chunk)
                     disp.handle(chunk)
+                elif ctype == "tool_progress":
+                    disp.handle(chunk)
                 elif ctype == "usage":
                     u = chunk["data"]
+                    LAST_COST += float(u.get("cost") or 0)
                     total_prompt += u.get("prompt_tokens", 0)
                     total_completion += u.get("completion_tokens", 0)
                     if tracker:
                         tracker.add(llm.MODEL, u.get("prompt_tokens", 0), u.get("completion_tokens", 0))
                     LAST_PROMPT_TOKENS = u.get("prompt_tokens", 0)
                     LAST_PEAK_PROMPT = max(LAST_PEAK_PROMPT, LAST_PROMPT_TOKENS)
+                    if LAST_PROMPT_TOKENS:
+                        anchor.update(tokens=LAST_PROMPT_TOKENS, wlen=base_len, marker=req_marker)
+                        if req_heur > 500 and not pending_imgs:
+                            calib["k"] = min(max(LAST_PROMPT_TOKENS / req_heur, 0.6), 3.0)
                     tel.usage(u)
                     _check_context(LAST_PROMPT_TOKENS)
                 elif ctype == "finish":
@@ -684,10 +773,8 @@ def agent_loop(messages, work_dir, session_id="", verbose=True, initial_images=N
                     if finish_reason == "length":
                         tel.add("finish_length")
                 elif ctype == "error":
-                    disp.handle(chunk)
-                    if verbose:
-                        ui.turn_footer(None, time.time() - t0)
-                    return _done("")
+                    err_chunk = chunk
+                    break
         except KeyboardInterrupt:
             disp.finish()
             if verbose:
@@ -707,24 +794,77 @@ def agent_loop(messages, work_dir, session_id="", verbose=True, initial_images=N
             if current_text:
                 debug.emit("AI", {"content": current_text[:2000]})
 
+        if err_chunk is not None:
+            kind = err_chunk.get("kind")
+            if kind == "context_overflow" and overflow_retries < 1:
+                overflow_retries += 1
+                lim = err_chunk.get("limit")
+                if isinstance(lim, int) and 0 < lim < CONTEXT_LIMIT:
+                    CONTEXT_LIMIT = lim
+                anchor.update(tokens=0)
+                tel.add("overflows")
+                logger.warn("context_overflow_retry", {"limit": lim})
+                if verbose:
+                    ui.print_warning("超出模型上下文上限，压缩后重试本轮")
+                force_compact = True
+                continue
+            if kind in ("stall", "stream") and stream_retries < 1 and not tool_calls:
+                stream_retries += 1
+                tel.add("stream_retries")
+                if verbose:
+                    ui.print_warning(f"{err_chunk.get('content')}，重试本轮")
+                continue
+            disp.handle(err_chunk)
+            if kind == "context_overflow":
+                _stop("上下文超出模型上限，压缩后仍放不下。请 /new 开新会话，或换窗口更大的模型")
+            if verbose:
+                ui.turn_footer(None, time.time() - t0)
+            return _done(final_text)
+        stream_retries = 0
+        overflow_retries = 0
+
         if not tool_calls:
+            reasoning_text = "".join(reasoning_parts)
+            # 只有思考、没有正文也没有工具调用：思考撞上了输出上限，或者模型空转
+            if not current_text and finish_reason == "length" and reasoning_text:
+                cur = effort_override or llm._thinking_effort()
+                lower = llm.lower_effort(cur)
+                if lower:
+                    effort_override = lower
+                    tel.add("effort_downgrades")
+                    logger.warn("reasoning_length_downgrade", {"from": cur, "to": lower})
+                    if verbose:
+                        ui.print_warning(f"思考写满了单次输出上限还没给出结果，本回合改用 {lower} 重试")
+                    continue
+                _stop("思考写满了单次输出上限仍没有结果。可以 /model 调低思考强度，或调大该 provider 的 max_tokens")
+                break
+            if not current_text and finish_reason in ("stop", "", None) and empty_nudges < 1:
+                empty_nudges += 1
+                tel.add("empty_replies")
+                transcript.append({
+                    "role": "user", "name": context.NOTE_NAME,
+                    "content": "（程序提示）上一条回复是空的。请继续：需要操作就调用工具，已经完成就给出最终答复。",
+                })
+                if verbose:
+                    ui.print_warning("模型返回了空回复，提醒一次")
+                continue
             asst = {"role": "assistant", "content": current_text}
             if reasoning_parts:
-                asst["reasoning_content"] = "".join(reasoning_parts)
+                asst["reasoning_content"] = reasoning_text
             if reasoning_details:
                 asst["reasoning_details"] = reasoning_details
             transcript.append(asst)
             if finish_reason == "length" and length_retries < 1:
                 length_retries += 1
                 transcript.append({
-                    "role": "user",
+                    "role": "user", "name": context.NOTE_NAME,
                     "content": ("上次回复被 max_tokens 截断（finish_reason=length），没有执行任何工具。"
                                 "请从断掉的地方继续，不要重写已经给出的内容。"),
                 })
                 if verbose:
                     ui.print_warning("输出被截断，自动续写一次")
                 continue
-            final_text = current_text
+            final_text = current_text or "[模型没有给出回复]"
             _finish_cleanup()
             break
 
@@ -769,7 +909,9 @@ def agent_loop(messages, work_dir, session_id="", verbose=True, initial_images=N
                 last_call_ok[_sig] = False
                 tel.tool_result(False)
                 if verbose:
-                    ui.print_tool_status(tool_name, tool_args if isinstance(tool_args, dict) else {}, "allow", result)
+                    _a = tool_args if isinstance(tool_args, dict) else {}
+                    ui.tool_start(tool_name, _a)
+                    ui.tool_done(tool_name, _a, "allow", result)
                 transcript.append(_cap_transcript_msg({
                     "role": "tool",
                     "tool_call_id": tc["id"],
@@ -781,6 +923,8 @@ def agent_loop(messages, work_dir, session_id="", verbose=True, initial_images=N
                 "args_hash": _sig[1],
                 "count": seen_calls[_sig],
             })
+            if verbose:
+                ui.tool_start(tool_name, tool_args)
             _script_hash = _shell_script_hash(str(tool_args.get("command", "")), work_dir) if tool_name == "shell" else None
             _script_changed = bool(
                 _script_hash and last_script_hash.get(_sig) and _script_hash != last_script_hash.get(_sig)
@@ -805,32 +949,26 @@ def agent_loop(messages, work_dir, session_id="", verbose=True, initial_images=N
                     if debug.is_skill_path(sp):
                         debug.emit("SKILL_LOAD", {"name": os.path.splitext(os.path.basename(sp))[0], "path": sp})
 
-            if verbose and STREAM_CODE:
-                if tool_name == "write_file":
-                    content = tool_args.get("content", "")
-                    if content:
-                        ui.preview_code(tool_args.get("path", ""), content)
-                elif tool_name == "edit_file":
-                    old_t = tool_args.get("old_text", "")
-                    new_t = tool_args.get("new_text", "")
-                    if old_t or new_t:
-                        ui.preview_edit(
-                            tool_args.get("path", ""),
-                            old_t, new_t
-                        )
+            # write_file 在审批前预览前几行；edit_file 执行后显示真实 diff
+            if verbose and STREAM_CODE and tool_name == "write_file":
+                content = tool_args.get("content", "")
+                if content:
+                    ui.preview_code(tool_args.get("path", ""), content)
 
             before_products = None
             if tool_name == "shell":
                 before_products = _snapshot_shell_products(str(tool_args.get("command", "")), work_dir)
 
-            if tool_name == "read_file" and _sig in read_cache:
-                result = read_cache[_sig]
+            _stamp = _read_stamp(tool_args.get("path"), work_dir) if tool_name == "read_file" else None
+            verdict = "allow"
+            if tool_name == "read_file" and _stamp and read_cache.get(_sig, (None, None))[1] == _stamp:
+                result = read_cache[_sig][0]
                 tel.add("reread")
             else:
                 try:
                     if verbose and ui.SPINNER_ENABLED:
-                        _spin_text = f"{tool_name}: {str(tool_args)[:50]}"
-                        with ui.Spinner(_spin_text, delay=2.0):
+                        _spin_text = f"{tool_name} {ui._summarize_args(tool_name, tool_args)}"
+                        with ui.Spinner(_spin_text, delay=1.5):
                             result = tools.execute(
                                 tool_name, tool_args,
                                 confirm_fn=confirm_fn, input_fn=input_fn,
@@ -856,14 +994,16 @@ def agent_loop(messages, work_dir, session_id="", verbose=True, initial_images=N
                     _mark_abort()
                     aborted = True
                     break
-                if tool_name == "read_file":
-                    read_cache[_sig] = result
+                verdict = tools.LAST_VERDICT
+                if tool_name == "read_file" and _stamp and _is_tool_ok(result):
+                    # 读之后文件被改过（mtime/大小变了）就不再命中，避免把旧内容当成新内容
+                    read_cache[_sig] = (result, _read_stamp(tool_args.get("path"), work_dir))
 
             if tool_name == "read_file" and not _is_temp_path(str(tool_args.get("path", "")), work_dir):
                 read_project = True
 
             if verbose:
-                ui.print_tool_status(tool_name, tool_args, tools.LAST_VERDICT, result)
+                ui.tool_done(tool_name, tool_args, verdict, result)
                 preview = (result or "").split("\n")[0]
                 if tool_name == "view_image" and "Error" not in preview:
                     try:

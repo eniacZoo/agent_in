@@ -56,7 +56,8 @@ _WHITELIST = {
     "work_dir", "provider", "max_tokens", "context_limit",
     "shell_timeout", "log_level", "safe_mode", "max_tool_iterations",
     "auto_summarize", "providers", "reasoning_effort", "compact_at_tokens",
-    "keep_recent_tokens", "compact_ratio", "keep_turn_reasoning", "task_temp_ttl_days",
+    "keep_recent_tokens", "compact_ratio", "keep_turn_reasoning", "keep_reasoning_chars",
+    "task_temp_ttl_days",
     # H 系列（v5.0）
     "max_retries", "retry_base_delay", "rate_limit",
     "capability_ttl_days", "auto_probe",
@@ -190,6 +191,7 @@ _PROFILES = {
         "compact_ratio": 0.70,
         "keep_recent_tokens": 24000,
         "keep_turn_reasoning": True,
+        "keep_reasoning_chars": 12000,  # 当前回合回传思考的字符预算；xhigh 单轮可达 20K+ token，全回传几轮就撑爆
     },
     "deepseek": {
         "context_limit": 196000,
@@ -198,11 +200,12 @@ _PROFILES = {
         "compact_ratio": 0.75,
         "keep_recent_tokens": 24000,
         "keep_turn_reasoning": False,
+        "keep_reasoning_chars": 0,
     },
 }
 _PROFILE_KEYS = (
     "context_limit", "max_tokens", "max_tool_iterations", "compact_ratio",
-    "keep_recent_tokens", "keep_turn_reasoning", "reasoning_effort",
+    "keep_recent_tokens", "keep_turn_reasoning", "keep_reasoning_chars", "reasoning_effort",
 )
 # 老版本 /config 会把当时的默认值整体落盘到 agent_config.json。
 # 这些值等于"用户没设置过"，不能压住新档位。

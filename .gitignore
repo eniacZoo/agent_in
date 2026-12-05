@@ -9,6 +9,11 @@ agent_config.json
 .env
 .env.*
 
+# 增量更新：补丁投放目录、更新前备份、写入中的临时文件
+updates/
+backups/
+*.update-tmp
+
 # 会话、日志、用量、能力缓存
 logs/
 sessions/

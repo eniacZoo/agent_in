@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import random
 import socket
+import ssl
 import urllib.error
 
 import config
@@ -39,6 +40,10 @@ def is_retryable_exception(exc) -> bool:
     """
     if isinstance(exc, urllib.error.HTTPError):
         return is_retryable_status(exc.code)
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return False          # 证书问题重试也没用
+    if isinstance(exc, ssl.SSLError):
+        return True           # TLS 握手/EOF 中断：代理、内网网关常见的抖动
     if isinstance(exc, (TimeoutError, ConnectionError, socket.timeout)):
         # socket.timeout 是 TimeoutError 的别名（3.10+），双列以兼容 3.8
         return True

@@ -1,110 +1,343 @@
 # agent_in
 
-agent_in 是一个命令行 Agent，版本 3.4。在指定工作目录中接收任务，通过 OpenAI 兼容接口调用模型，并由模型自行读取文件、修改文件和执行命令，直至任务完成或需要用户确认。
+离线优先的命令行 Agent。当前版本 **4.0.0「潮汐」**。
 
-## 功能
+agent_in 在你指定的工作目录里接任务，通过 OpenAI 兼容接口调用大模型，由模型自己读写文件、执行命令、用 Python 处理表格和文档、打开本地网页截图验收，一直做到任务完成，或者停下来请你拍板。
 
-内置 12 个工具：
+- 核心只用 Python 标准库；办公文档和建站要用的第三方包已经放在 `vendor/`，内网离线也能用
+- 适合两类工作：日常办公（Excel 拆分汇总、Word 周报、PPT、PDF 翻译）和轻量的代码编写（小工具、数据脚本、本地网页）
+- 接 DeepSeek、OpenRouter、本地 vLLM / Qwen 等任何 OpenAI 兼容接口
 
-`read_file`、`write_file`、`edit_file`、`shell`、`python`、`preview_page`、`job`、`todo_write`、`ask_user`、`view_image`、`glob`、`grep`。
+---
 
-- 交互对话，或用一条命令执行单次任务
-- 危险操作在执行前请求确认，包括删除、覆盖写入，以及写出工作目录
-- 会话可保存并恢复
-- 支持表格、Word、演示文稿、PDF 和本地网页相关任务
-- 技能以文件形式提供，不额外注册工具
+## 4.0「潮汐」
 
-## 环境
+名字来自这一版最核心的改进：上下文像潮水，随任务涨起，到线就退，不再漫过堤岸。4.0 是一个大版本，也是一个稳定版本；之后的修复都以 4.0.x 增量补丁发布（见[更新](#更新)）。
 
-- Python 3.14
-- 一个 OpenAI 兼容接口（地址、模型名、API Key）
+- **长任务不再撑爆上下文**：一条指令跑上百轮工具调用，也能在回合中途压缩；你的原话一直保留；摘要优先在原窗口上做，命中缓存，看得到全文
+- **按真实用量估算**：以接口返回的 token 数为锚点并自动校准。旧算法按字符数估，Qwen 处理数字表格时会低估一倍多
+- **对思考模型友好**：思考链按预算回传；思考写满输出上限还没结果时自动降一档重试；空回复会提醒一次
+- **出错说人话，能自己恢复**：上下文超限时压缩后重试；鉴权、模型不存在、限流、服务端错误各有提示；流卡住、网络中断自动重试
+- **新的终端界面**：工具一行、结果一行；思考折叠成一行；等待和生成时有实时状态；回复渲染 Markdown，中文表格对齐；改文件显示带行号的 diff
+- **增量更新**：补丁包加 `update.py`，只替换改动到的文件，先备份，可回滚
 
-`vendor/` 中的原生扩展为 Windows 上的 CPython 3.14。使用其他版本时，基础对话可以运行，读取或生成办公文档时会导入失败。
+完整变更见 [CHANGELOG.md](CHANGELOG.md)。
 
-## 配置
+---
 
-在仓库根目录复制示例配置：
+## 快速开始
 
-```text
+### 1. 准备环境
+
+- **Windows 10 / 11 + Python 3.14**（推荐）。`vendor/` 里的原生扩展按 CPython 3.14 win_amd64 编译。用其他 Python 版本时，对话、写代码、跑命令都正常，读写 Office 文档会导入失败
+- **一个 OpenAI 兼容接口**：地址、模型名、API Key
+- 网页截图验收用系统自带的 **Microsoft Edge**
+
+macOS / Linux 也能运行核心功能，`vendor/` 里的原生包不适用。
+
+### 2. 配置
+
+```powershell
 copy agent_config.example.json agent_config.json
 ```
 
-编辑 `agent_config.json`：
+打开 `agent_config.json`，把 `YOUR_API_KEY` 换成真实密钥、`model` 换成实际模型名。示例里有三种接法：
 
-- 将 `YOUR_API_KEY` 替换为实际密钥
-- 将 `model` 替换为实际模型名
-- `default` 按 DeepSeek 填写
-- 使用 Qwen 或同类本地服务时，按示例中的 `local` 填写，并保留 `"kind": "qwen"`，以便使用对应的上下文预算
+| 名字 | 适用 | 要点 |
+|------|------|------|
+| `default` | DeepSeek 等云端接口 | 只需地址、密钥、模型名 |
+| `local` | 本地 vLLM / Qwen | 保留 `"kind": "qwen"`，套用 Qwen 的上下文预算 |
+| `openrouter` | OpenRouter | `request` 里的内容会原样并入请求体，用来开思考、指定上游 |
 
-`agent_config.json` 仅保存在本机，不会进入版本库。
+`"provider"` 决定启动时默认用哪一个。`agent_config.json` 只留在本机，已在 `.gitignore` 里。
 
-## 使用
+### 3. 运行
 
-在目标目录中启动。未指定目录时，工作目录为当前目录。
-
-```text
-python agent.py
-python agent.py "列出当前目录中的文件，并说明项目用途"
-python agent.py -w D:\work\demo "根据代码为 README 补充安装说明"
-python agent.py -V
+```powershell
+python agent.py                                   # 交互模式，在当前目录工作
+python agent.py -w D:\work\月报                    # 指定工作目录
+python agent.py "列出当前目录的文件并说明用途"        # 单次任务，做完退出
+python agent.py -r                                # 继续上一次会话
+python agent.py --provider local "看一下目录结构"    # 临时换接口
+python agent.py -i 截图.png "说明这张截图里的问题"    # 附带图片
+python agent.py -V                                # 版本
 ```
 
-不提供任务文本时进入交互模式。输入任务后回车发送，`/quit` 退出。
+交互模式里直接输入任务回车；`/help` 看全部命令，`/quit` 退出。
 
-继续上一次会话：
+---
 
-```text
-python agent.py -r "继续未完成的任务"
-```
+## 界面
 
-指定接口、附带图片：
+一次典型的任务长这样（Windows Terminal 下）：
 
 ```text
-python agent.py --provider local "查看当前目录结构"
-python agent.py -i screenshot.png "说明这张界面截图中的问题"
+› 把 sales.xlsx 按区域拆成多个 sheet
+
+○ 思考 6s · 1.2K 字
+● read_file  sales.xlsx
+  ⎿  结构摘要 · [sales.xlsx] 2 个 sheet …
+● edit_file  split.py
+  ⎿  已替换 1 处
+        3 - ws = wb.active
+        3 + ws = wb['明细']
+● python  wb = openpyxl.load_workbook('sales.xlsx')  (34 行)
+  ⎿  写出 6 个 sheet · 0.8s
+
+已按区域拆成 6 个 sheet，写到 output/按区域.xlsx。
+
+  区域  行数  金额（万）
+  ────  ────  ──────────
+  华东   412     1,286.4
+  华南   298       903.7
+
+  ── 4 轮 · 38.4s · 上下文 21K/128K · 输入 72.5K（缓存 64%）· 输出 910 · $0.0061 ──
 ```
 
-## 交互命令
+- **● 一行是工具调用，⎿ 是结果**。`edit_file` 显示带行号的 diff，`write_file` 在确认前预览前几行
+- **思考默认折叠成一行**，只显示用时和字数。想看全文用 `/think stream`，不想看用 `/think off`
+- **等待模型、思考中、生成工具参数时**，当前行是一条实时状态（耗时、字数、第几轮、上下文占用），长时间思考不会像卡住
+- **回复按行渲染 Markdown**：标题、加粗、行内代码、列表、代码块，表格按中文显示宽度对齐
+- **每个回合结束一行统计**：轮次、耗时、上下文峰值、输入（缓存命中率）、输出，接口返回费用时显示花费
 
-会话中输入 `/help` 可查看全部命令。常用命令如下。
+界面分两档，自动选择：
+
+| 外观 | 何时 | 特点 |
+|------|------|------|
+| fancy | Windows Terminal、VS Code 终端、macOS / Linux 终端 | Unicode 符号，diff 行带背景色 |
+| plain | Windows 传统控制台（conhost）、输出被重定向 | 只用 ASCII 符号，中文 GBK 字体也能正常显示，布局相同 |
+
+相关开关（环境变量，PowerShell 里用 `$env:AGENT_UI="plain"` 设置）：
+
+| 变量 | 作用 |
+|------|------|
+| `AGENT_UI=fancy\|plain` | 强制外观 |
+| `THINK_VIEW=fold\|stream\|off` | 思考显示方式（也可以用 `/think` 随时切换） |
+| `COLOR=never\|always` | 关闭 / 强制颜色 |
+| `SPINNER=0` | 关闭实时状态行和转圈 |
+| `STREAM_CODE=0` | 不显示文件预览和 diff |
+| `AGENT_AMBIGUOUS_WIDE=0\|1` | 表格错位时手动指定"宽度不定"字符占 1 列还是 2 列 |
+| `LOG_TERMINAL=error\|all` | 把日志里的错误 / 警告也打到终端（默认只写日志文件） |
+
+---
+
+## 常用命令
 
 | 命令 | 说明 |
 |------|------|
-| `/status` | 查看当前模型、上下文占用和安全开关 |
+| `/status` | 当前模型、上下文占用、本会话统计、安全开关 |
 | `/model 名称 [low\|medium\|xhigh]` | 切换模型或思考强度 |
-| `/provider 名称` | 切换配置中的接口 |
-| `/new` | 开始新会话 |
-| `/sessions` | 列出最近会话 |
-| `/resume 编号` | 恢复指定会话 |
-| `/continue` | 从中断处继续任务 |
-| `/ls skills` | 列出技能 |
-| `/read-skill 名称` | 显示技能流程 |
-| `/use 名称 [参数]` | 执行脚本技能 |
-| `/clean list` | 列出可清理的临时文件 |
-| `/clean now` | 清理当前会话的临时文件，包括已生成的脚本 |
+| `/provider 名称` | 切换配置里的接口 |
+| `/think fold\|stream\|off` | 思考显示：折叠 / 流式全文 / 不显示 |
+| `/new` | 开新会话 |
+| `/sessions`、`/resume 编号` | 最近会话、恢复会话 |
+| `/continue` | 任务被停下后，从交接摘要接着做 |
+| `/tree`、`/fork [id]` | 会话树；从某条消息分叉 |
+| `/memory`、`/memory add 文本` | 查看 / 追加跨会话记忆 |
+| `/ls skills`、`/read-skill 名称`、`/use 名称 [参数]` | 列出技能、查看流程、执行脚本技能 |
+| `/clean list`、`/clean now` | 列出 / 清理临时文件 |
+| `/paste` | 多行粘贴（单独一行 `.` 结束） |
 | `/quit` | 退出 |
 
-思考强度默认为 `low`。`medium` 适用于一般任务。`xhigh` 会显著增加思考长度和上下文占用。
+按 Ctrl+C 中止当前回合，会话保留。
 
-## 技能与离线库
+---
 
-技能位于 `skills/`。Markdown 流程由 `/read-skill` 显示，也可由模型读取。脚本技能通过 `/use` 执行，例如：
+## 工具
 
-```text
-/read-skill 周报转docx
-/use read_xlsx 表.xlsx
+模型能用的工具固定为 12 个。新能力优先写成技能文件，不加工具。
+
+| 工具 | 作用 |
+|------|------|
+| `read_file` | 读文本（带行号，单次最多 500 行）；xlsx / docx / pptx / pdf 返回结构摘要 |
+| `write_file` | 新建、覆盖或追加文件；覆盖已有文件前会请你确认 |
+| `edit_file` | 精确替换，可一次提交多处，返回 diff |
+| `shell` | 执行命令（Windows 下是 PowerShell）；超过 15 秒自动转后台，不会被杀掉 |
+| `python` | 直接运行 Python 片段，自带 `vendor/` 里的包；脚本留在会话目录，可以接着改 |
+| `job` | 查看后台任务的新输出，或停止它 |
+| `glob`、`grep` | 找文件、搜内容 |
+| `todo_write` | 多步任务的待办清单，压缩上下文后仍保留 |
+| `ask_user` | 需要你拍板时出选择题 |
+| `view_image` | 看图（模型支持视觉时） |
+| `preview_page` | 用系统 Edge 给本地网页截图（1440×900 与 390×844） |
+
+---
+
+## 上下文与长任务
+
+- **只追加，到线才压缩**：没到阈值时完整历史原样发送，请求前缀稳定，接口的前缀缓存能命中
+- **压缩**：估算占用达到「输入预算 × 压缩比例」时做一次结构化摘要（目标、约束、已完成、踩过的坑、当前状态、下一步、关键事实），保留最近一段原文；你当前的请求原文固定在摘要后面。摘要优先在原窗口末尾追加指令来做，窗口放不下时改用节选，摘要模型不可用时用程序兜底
+- **估算**：以上一次接口返回的真实 token 数为锚点，只估算之后新增的消息，并按真实值校准
+- **超限恢复**：接口报上下文超长时，压缩后重试本轮，并从报错里记下真实上限
+- **停机**：同一调用得到同一结果 10 次、连续 5 次工具错误、30 轮没有产出也没有待办推进、达到最大轮数时停下，留下交接摘要；输入 `/continue` 接着做
+
+按接口分两档预算，自动选择：名字以 `office` 开头或 `"kind": "qwen"` 的用 Qwen 档，其余用 DeepSeek 档。
+
+| | Qwen 档 | DeepSeek 档 |
+|---|---|---|
+| 上下文窗口 | 128K | 196K |
+| 单次输出上限 | 32K | 16K |
+| 最大工具轮次 | 200 | 300 |
+| 压缩比例 | 0.70 | 0.75 |
+| 回传思考链 | 是，当前回合最多 12000 字 | 否 |
+
+思考强度 `low` / `medium` / `xhigh` 用 `/model <接口> <强度>` 切换，默认 `low`。`xhigh` 思考更长、更慢，4.0 起不会再因此撑爆上下文。
+
+---
+
+## 配置参考
+
+### 顶层字段
+
+| 字段 | 默认 | 说明 |
+|------|------|------|
+| `provider` | `default` | 启动时用哪个接口 |
+| `providers` | | 接口表，见下 |
+| `reasoning_effort` | `low` | 思考强度 |
+| `safe_mode` | `true` | 危险操作先确认 |
+| `auto_summarize` | `true` | 允许自动压缩上下文 |
+| `max_retries` | `3` | 连接失败重试次数（指数退避） |
+| `rate_limit` | `0` | 同一模型两次请求的最小间隔秒数 |
+| `task_temp_ttl_days` | `7` | 临时目录多少天不用就清理 |
+
+### 接口字段（`providers.<名字>`）
+
+| 字段 | 说明 |
+|------|------|
+| `base_url`、`api_key`、`model` | 必填 |
+| `kind` | 写 `qwen` 套用 Qwen 档预算 |
+| `request` | 原样并入请求体，例如 OpenRouter 的 `reasoning`、`provider` |
+| `context_limit`、`max_tokens`、`max_tool_iterations` | 覆盖档位里的窗口、单次输出、最大轮次 |
+| `compact_ratio`、`keep_recent_tokens` | 覆盖压缩阈值比例、压缩后保留的原文量 |
+| `keep_turn_reasoning`、`keep_reasoning_chars` | 是否回传当前回合思考、回传的字符预算 |
+
+### 环境变量
+
+除了[界面](#界面)一节的开关，还有：
+
+| 变量 | 作用 |
+|------|------|
+| `AGENT_PROVIDER`、`CONTEXT_LIMIT`、`MAX_TOKENS`、`SAFE_MODE` | 对应配置项，优先级低于 `agent_config.json` |
+| `STREAM_STALL_SEC` | 模型流多少秒没有任何数据算卡住，默认 180 |
+| `LOG_LEVEL` | 日志级别 |
+
+优先级：命令行 > `agent_config.json` > 环境变量 > 内置默认。
+
+---
+
+## 技能与离线依赖
+
+技能是文件，不是新工具，放在 `skills/`：
+
+- **流程技能**（`*.md`）：Excel、Word、PPT、PDF、网页、周报、翻译、数据拆分入库、数据管理系统、网页验收等。模型按需用 `read_file` 读取；你可以用 `/read-skill 名称` 查看
+- **脚本技能**（`skills/<名字>/`）：由你用 `/use 名称 [参数]` 执行，首次执行前做静态扫描并请你确认
+- **建站脚手架**：`skills/templates/webapp/`（FastAPI + Vue 3 + ECharts，不需要构建）
+
+办公和建站用到的第三方包都在 `vendor/`（openpyxl、pandas、python-docx、python-pptx、pypdf、FastAPI、Vue、ECharts 等，清单见 `vendor/README.md`），运行时自动加入 `PYTHONPATH`。程序会拒绝 `pip install`、`conda install`、`npm install`。
+
+---
+
+## 安全
+
+agent_in 是个人工具，安全措施够日常使用，不是沙箱：
+
+- `SAFE_MODE` 默认开：危险 shell 命令、写出工作目录、覆盖已有文件、多处替换，执行前请你确认；不交互的单次任务里一律拒绝
+- 规则在 `rules/dangerous_shell.json` 与 `rules/sensitive_paths.json`，可自行增减
+- 中高风险操作的审批结果（放行、确认、拒绝、阻断）按月写入 `logs/audit_*.jsonl`
+- **局限**：`python` 工具，以及 shell 里运行的 Python 脚本，不经过路径守卫。处理重要文件前请自行备份，或让模型先复制一份再改
+
+---
+
+## 更新
+
+### 版本规则
+
+版本号是 `主版本.次版本.修订号`，每个主版本有一个代号。
+
+- **4.0.x**：都属于「潮汐」，修 bug 和小改动，以**增量补丁**发布
+- **4.x.0**：新功能
+- **5.0.0**：下一个大版本，换代号；跨主版本请整包重装
+
+### 打补丁
+
+补丁包形如 `agent_in-4.0.1.patch.zip`，只装改动到的文件和一份清单。
+
+1. 关掉正在运行的 agent
+2. 把补丁包放进程序目录下的 `updates\`（没有就新建）。跳过的版本一起放进去即可，会按顺序接着打
+3. 执行：
+
+```powershell
+python update.py
 ```
 
-办公文档和网页开发使用的库已置于 `vendor/`，运行时会加入 `PYTHONPATH`。程序会拒绝 `pip install`、`conda install` 和 `npm install`。
+脚本列出能接上当前版本的补丁和每个补丁的说明，确认后依次应用。其他用法：
 
-`preview_page` 使用系统已安装的 Edge 对页面截图，分辨率为 1440×900 和 390×844。`vendor/` 中的 Playwright 不包含浏览器。
+```powershell
+python update.py agent_in-4.0.1.patch.zip   # 直接指定补丁包
+python update.py --check                    # 只检查，不改文件
+python update.py --rollback                 # 撤销最近一次更新，可连续撤销
+python update.py --history                  # 已打过的补丁
+```
 
-## 会话与临时文件
+`update.py` 的保证：
 
-Python 工具生成的脚本保存在当前会话目录中，会话结束后仍然保留，可在后续回合继续使用。`/clean now` 会删除当前会话的临时文件。超过 7 天未使用的任务目录在下次启动时清理，当前会话除外。
+- 当前版本必须对得上补丁的起点，补丁内每个文件的校验值必须对得上，否则一个文件都不动
+- 你本地改过的文件不会被默默覆盖：脚本会列出来，确认要覆盖再加 `--force`
+- 动手前把要改、要删的文件备份到 `backups\`；任何一步失败自动回滚
+- 永远不碰你的数据：`agent_config.json`、`sessions\`、`logs\`、`memory\`、`usage\`、`temp\`
+- 只用标准库，不依赖程序本身；程序坏了也能用它修
+
+从 3.x 升级到 4.0：整包替换程序文件，保留上面这些数据文件和目录即可。
+
+---
+
+## 目录结构
+
+```text
+agent_in/
+├── agent.py            入口：交互 / 单次任务
+├── loop.py             Agent 循环：请求模型 → 执行工具 → 回填结果
+├── context.py          上下文：估算、思考回传、压缩
+├── llm.py              OpenAI 兼容客户端：流式、工具调用、思考、错误分类
+├── tools.py            12 个工具
+├── ui.py               终端界面
+├── commands.py         斜杠命令
+├── update.py           增量更新
+├── version.py          版本号
+├── config.py  providers.py  session.py  memory_manager.py  telemetry.py  todo.py  taskdir.py …
+├── tool_guard.py  approval.py  audit.py  rules/        审批、审计与规则
+├── skills/             流程技能、脚本技能、建站脚手架
+├── vendor/             离线第三方包
+├── chat_3.8.py         最早的独立对话客户端，agent_in 由它拆出
+└── agent_config.example.json
+```
+
+运行时生成、不进版本库的目录：`logs/`、`sessions/`、`usage/`、`memory/`、`temp/`、`backups/`、`updates/`。
+
+---
+
+## 常见问题
+
+**Qwen 开 xhigh 以前经常卡住或中途断掉？**
+原因是当前回合的思考链全部回传、又没有计入估算，几轮就超出窗口，并被误报成"无法连接模型"。4.0 已经修掉。仍然嫌慢，可以 `/model <接口> medium`。
+
+**终端里出现方框或乱码？**
+传统控制台的字体缺少这些符号。设置 `$env:AGENT_UI="plain"`，或者改用 Windows Terminal。
+
+**表格或边框对不齐？**
+不同终端对"宽度不定"字符的处理不同，试试 `$env:AGENT_AMBIGUOUS_WIDE="0"` 或 `"1"`。
+
+**提示"无法连接模型"？**
+4.0 起只在网络层失败时出现（DNS、代理、TLS、接口地址不通）。鉴权、模型名、额度等问题会直接给出状态码和原因。
+
+**读 xlsx / docx 时报 DLL 加载失败或导入失败？**
+`vendor/` 的原生扩展只适配 Python 3.14，请用 3.14 启动 `agent.py`。
+
+**任务停下来说"连续 N 轮无产出"？**
+这是防空转的保护。看一眼交接摘要，没问题就输入 `/continue` 接着做。
+
+---
 
 ## 许可
 
-本仓库源码采用 [MIT License](LICENSE)。`vendor/` 中的第三方包保留各自的上游许可证。
-
-设计说明见 [docs/plan.md](docs/plan.md)，版本记录见 [docs/CHANGELOG.md](docs/CHANGELOG.md)。
+源码采用 [MIT License](LICENSE)。`vendor/` 中的第三方包保留各自的上游许可证。

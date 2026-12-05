@@ -1,16 +1,21 @@
-from __future__ import annotations
-
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-context.py — 上下文自动管理（F4，叶子模块）
+context.py — 上下文窗口与压缩（叶子模块，零本地依赖）
 
-策略（由轻到重，逐级触发）：
-1. 工具结果截断（最轻，无 LLM 成本）
-2. 历史轮次摘要（有 LLM 成本，可选开关）
-3. 滑动窗口兜底（最后手段）
+只追加：未到阈值时把完整轨迹发给模型，请求前缀稳定，缓存能命中。
+到阈值才压缩一次，结果作为 marker 消息追加进轨迹（可存盘、可恢复）。
 
-零本地模块依赖。依赖注入 llm_chat_fn 避免 import llm。
+要点：
+- 估算：优先用上一次接口返回的真实 prompt_tokens 作锚点，只对之后新增的消息做粗估。
+  粗估按 ASCII / 非 ASCII 分开算，并计入要回传的思考链。
+- 思考回传：当前回合的 assistant 思考从新到旧在字符预算内回传，最新一条超预算时只回传首尾节选。
+- 压缩：单个长任务（一条用户消息 + 上百轮工具调用）也能压。用户当前请求原文固定在摘要后面，
+  不再因为要保留它而保留它之后的全部内容。
+- 摘要：能放下时在现有窗口末尾追加压缩指令（前缀相同，缓存命中，摘要模型看得到全文）；
+  放不下（例如已经超限）时退回渲染节选；摘要模型不可用时用程序兜底。
+
+依赖注入 llm_chat_fn，不 import llm。
 """
 import json
 
@@ -18,464 +23,126 @@ import json
 # ---------------------------------------------------------------------------
 # 常量
 # ---------------------------------------------------------------------------
-TOOL_TRUNCATE_THRESHOLD = 2000  # tool result 超过此长度才截断
-TOOL_KEEP_CHARS = 2000           # 截断后保留前 N 字符
-TOOLCALL_ARG_KEEP_CHARS = 200    # 旧 tool_call 大参数保留的前 N 字符
-SUMMARIZE_RATIO = 0.80          # > context_limit * 0.8 触发摘要
-OVERFLOW_RATIO = 0.90           # > context_limit * 0.9 触发滑动窗口
-RECENT_KEEP = 6                 # 摘要时保留最近 K 轮
-SUMMARY_MAX_CHARS = 1500        # 摘要输出最大字符数
-TRANSCRIPT_TOOL_MAX_CHARS = 20000  # 轨迹里单条 tool / write content 上限
-KEEP_RECENT_TOKENS = 20000         # 窗口默认保留最近 token
+TRANSCRIPT_TOOL_MAX_CHARS = 20000   # 轨迹里单条 tool / write content 上限
+COMPACT_MARK = "context_compaction"  # marker 消息的 name
+SUMMARY_NAME = "context_summary"     # 窗口里渲染出的摘要消息的 name
+NOTE_NAME = "agent_note"             # 程序插入的提示（续写、空回复提醒等），不算用户回合
+COMPACT_SUMMARY_MAX = 7000           # 摘要正文上限（字符）
+COMPACT_INPUT_MAX = 90000            # 渲染节选喂给摘要模型的上限（字符）
+COMPACT_MIN_GAIN = 2000              # 能省下的估算 token 少于这个数就不值得调一次摘要
+TASK_PIN_MAX = 6000                  # 固定在摘要后的用户原话上限（字符）
+REASONING_KEEP_CHARS = 12000         # 当前回合回传思考的默认字符预算
+IMAGE_PART_TOKENS = 800              # 多模态图片的粗估
 
-_SUMMARY_PROMPT = """请将以下对话历史压缩为一段简短摘要（不超过{max_chars}字），要求保留：
-1. 用户的原始目标/任务
-2. 已完成的关键步骤
-3. 重要决策
-4. 涉及的文件路径
-5. 未完成的事项
-
-格式：「之前的进展：…」"""
-
-
-def _estimate_tokens(messages: list) -> int:
-    """
-    无 LLM 成本的 token 粗估（用于摘要/截断后的重新估算）。
-    启发式：字符数 / 2（中文约 1.5~2 字符/token，英文约 4，取折中偏保守）。
-    另计每条消息的结构开销。
-    """
-    chars = 0
-    for m in messages:
-        c = m.get("content")
-        if isinstance(c, str):
-            chars += len(c)
-        elif isinstance(c, list):
-            chars += 200  # 多模态内容粗估
-        tcs = m.get("tool_calls")
-        if tcs:
-            import json as _json
-            chars += len(_json.dumps(tcs, ensure_ascii=False))
-    return max(int(chars / 2) + 4 * len(messages), 1)
+_INTERNAL_USER_NAMES = (COMPACT_MARK, SUMMARY_NAME, NOTE_NAME)
 
 
 # ---------------------------------------------------------------------------
-# 策略 1: 工具结果截断
+# 估算
 # ---------------------------------------------------------------------------
-def trim_tool_results(messages: list, keep_last: int = 1) -> tuple:
+def text_tokens(s) -> float:
+    """粗估一段文本的 token。ASCII 约 3.3 字符/token，中文等非 ASCII 约 0.7 token/字。"""
+    if not s:
+        return 0.0
+    if not isinstance(s, str):
+        s = str(s)
+    n = len(s)
+    extra = len(s.encode("utf-8", "replace")) - n   # 非 ASCII 多出来的字节数
+    wide = extra // 2                                # CJK 每字 3 字节，多 2 字节
+    return (n - wide) / 3.3 + wide * 0.7
+
+
+def reasoning_text(m) -> str:
+    """消息里的思考全文：优先 reasoning_details，其次 reasoning_content。"""
+    det = m.get("reasoning_details")
+    if isinstance(det, list) and det:
+        parts = []
+        for it in det:
+            if isinstance(it, dict):
+                t = it.get("text") or it.get("summary") or ""
+                if isinstance(t, str):
+                    parts.append(t)
+        if parts:
+            return "".join(parts)
+    rc = m.get("reasoning_content")
+    return rc if isinstance(rc, str) else ""
+
+
+def message_tokens(m) -> float:
+    t = 4.0
+    c = m.get("content")
+    if isinstance(c, str):
+        t += text_tokens(c)
+    elif isinstance(c, list):
+        for part in c:
+            if isinstance(part, dict) and part.get("type") == "text":
+                t += text_tokens(part.get("text") or "")
+            else:
+                t += IMAGE_PART_TOKENS
+    tcs = m.get("tool_calls")
+    if tcs:
+        t += text_tokens(json.dumps(tcs, ensure_ascii=False))
+    if m.get("_keep_reasoning"):
+        t += text_tokens(m.get("_reasoning_send") or reasoning_text(m))
+    return t
+
+
+def estimate_tokens(messages) -> int:
+    """无 LLM 成本的粗估。只算会发出去的部分（思考仅算标了 _keep_reasoning 的）。"""
+    return max(int(sum(message_tokens(m) for m in messages)), 1)
+
+
+# ---------------------------------------------------------------------------
+# 用户回合
+# ---------------------------------------------------------------------------
+def is_real_user(m) -> bool:
+    return (isinstance(m, dict) and m.get("role") == "user"
+            and m.get("name") not in _INTERNAL_USER_NAMES)
+
+
+def last_real_user_index(msgs, default=-1):
+    for i in range(len(msgs) - 1, -1, -1):
+        if is_real_user(msgs[i]):
+            return i
+    return default
+
+
+# ---------------------------------------------------------------------------
+# 思考回传
+# ---------------------------------------------------------------------------
+def mark_turn_reasoning(window, budget_chars=REASONING_KEEP_CHARS):
     """
-    对非最近 keep_last 轮的 tool 消息做超长截断。
-
-    参数：
-        messages: full_messages 列表（含 system）
-        keep_last: 保留最近 N 个 tool 消息不截断
-
-    返回：
-        (new_messages, saved_chars)
+    给当前回合（最后一条真实用户消息之后）的 assistant 标记要回传的思考。
+    从新到旧累加，超出 budget_chars 就停。最新一条单独就超预算时，只回传首尾节选（纯文本）。
+    只改 window 里的副本。返回回传的思考字符数。
     """
-    if not messages:
-        return messages, 0
-
-    # 找所有 tool 消息的索引
-    tool_indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
-    # 最近 keep_last 个不截断
-    skip_set = set(tool_indices[-keep_last:] if keep_last > 0 else [])
-
-    new_messages = [dict(m) for m in messages]  # 浅拷贝
-    saved_chars = 0
-
-    for i in tool_indices:
-        if i in skip_set:
+    budget = int(budget_chars or 0)
+    if budget <= 0:
+        return 0
+    start = last_real_user_index(window) + 1
+    used = 0
+    for m in reversed(window[start:]):
+        if m.get("role") != "assistant":
             continue
-        content = new_messages[i].get("content", "")
-        if isinstance(content, str) and len(content) > TOOL_TRUNCATE_THRESHOLD:
-            original_len = len(content)
-            truncated = content[:TOOL_KEEP_CHARS] + f"\n…(truncated {original_len - TOOL_KEEP_CHARS} chars)"
-            new_messages[i]["content"] = truncated
-            saved_chars += (original_len - len(truncated))
-
-    return new_messages, saved_chars
-
-
-def _omit_arg_stub(n, path):
-    """超长写入参数整段换成元数据，不留任何可被照抄进文件的正文。"""
-    return {"_omitted": True, "chars": n, "path": path}
-
-
-def trim_tool_call_args(messages: list, keep_last: int = 2) -> tuple:
-    """
-    对较旧的 assistant.tool_calls 参数瘦身：
-    write_file.content / edit_file.old_text / edit_file.new_text
-    超长时整段换成路径短记。
-
-    最近 keep_last 条带 tool_calls 的 assistant 消息不动。
-    返回 (new_messages, saved_chars)
-    """
-    BIG_KEYS = ("content", "old_text", "new_text")
-    idxs = [i for i, m in enumerate(messages)
-            if m.get("role") == "assistant" and m.get("tool_calls")]
-    skip = set(idxs[-keep_last:] if keep_last > 0 else [])
-
-    new_messages = [dict(m) for m in messages]
-    saved = 0
-    for i in idxs:
-        if i in skip:
+        r = reasoning_text(m)
+        if not r:
             continue
-        tcs = []
-        changed = False
-        for tc in new_messages[i]["tool_calls"]:
-            fn = (tc.get("function") or {})
-            raw = fn.get("arguments") or ""
-            try:
-                args = json.loads(raw)
-            except (json.JSONDecodeError, TypeError):
-                tcs.append(tc)
-                continue
-            if not isinstance(args, dict):
-                tcs.append(tc)
-                continue
-            hit = False
-            for k in BIG_KEYS:
-                v = args.get(k)
-                if isinstance(v, str) and len(v) > TOOLCALL_ARG_KEEP_CHARS:
-                    args[k] = _omit_arg_stub(len(v), args.get("path") or "")
-                    hit = True
-            if not hit:
-                tcs.append(tc)
-                continue
-            new_raw = json.dumps(args, ensure_ascii=False)
-            saved += len(raw) - len(new_raw)
-            new_tc = dict(tc)
-            new_fn = dict(fn)
-            new_fn["arguments"] = new_raw
-            new_tc["function"] = new_fn
-            tcs.append(new_tc)
-            changed = True
-        if changed:
-            new_messages[i] = dict(new_messages[i])
-            new_messages[i]["tool_calls"] = tcs
-    return new_messages, saved
-
-
-# ---------------------------------------------------------------------------
-# 策略 2: 历史轮次摘要
-# ---------------------------------------------------------------------------
-def summarize_old(messages: list, llm_chat_fn, old_slice: list) -> str:
-    """
-    调 LLM 对 old_slice（最旧的 N 轮）生成摘要。
-
-    参数：
-        messages: 完整 messages（未使用，保留接口一致性）
-        llm_chat_fn: callable(messages, ...) -> generator of chunks（依赖注入）
-        old_slice: 需要被摘要的消息列表
-
-    返回：
-        摘要文本（≤ SUMMARY_MAX_CHARS 字）。失败返回空字符串。
-    """
-    if not llm_chat_fn or not old_slice:
-        return ""
-
-    # 构造摘要请求
-    history_text = ""
-    for m in old_slice:
-        role = m.get("role", "")
-        content = m.get("content", "")
-        if isinstance(content, list):
-            content = "[多模态内容]"
-        if isinstance(content, str) and len(content) > 500:
-            content = content[:500] + "..."
-        if role == "tool":
-            content = f"[tool result] {content[:200]}"
-        history_text += f"{role}: {content}\n"
-
-    prompt = _SUMMARY_PROMPT.format(max_chars=SUMMARY_MAX_CHARS)
-    summarize_messages = [
-        {"role": "system", "content": prompt},
-        {"role": "user", "content": history_text},
-    ]
-
-    try:
-        result_parts = []
-        for chunk in llm_chat_fn(summarize_messages):
-            if chunk.get("type") == "text":
-                result_parts.append(chunk["content"])
-            elif chunk.get("type") == "error":
-                return ""
-        summary = "".join(result_parts).strip()
-        if len(summary) > SUMMARY_MAX_CHARS:
-            summary = summary[:SUMMARY_MAX_CHARS]
-        return summary
-    except Exception:
-        return ""
-
-
-# ---------------------------------------------------------------------------
-# 策略 3: 滑动窗口兜底
-# ---------------------------------------------------------------------------
-def sliding_window(messages: list, recent_keep: int = RECENT_KEEP) -> tuple:
-    """
-    硬截断：只保留 system + 首条 user + 最近 recent_keep 轮。
-
-    返回：(new_messages, removed_count)
-    """
-    if not messages:
-        return messages, 0
-
-    # 分离 system
-    system_msgs = [m for m in messages if m.get("role") == "system"]
-    non_system = [m for m in messages if m.get("role") != "system"]
-
-    if len(non_system) <= recent_keep:
-        return messages, 0
-
-    # 找首条 user
-    first_user_idx = None
-    for i, m in enumerate(non_system):
-        if m.get("role") == "user":
-            first_user_idx = i
+        if used == 0 and len(r) > budget:
+            head = budget // 3
+            tail = budget - head
+            m["_reasoning_send"] = r[:head] + "\n…（中间思考已省略）…\n" + r[-tail:]
+            m["_keep_reasoning"] = True
+            return budget
+        if used + len(r) > budget:
             break
-
-    # 最近 recent_keep 条非 system 消息
-    recent = non_system[-recent_keep:]
-    # 如果最近部分的第一条不是 user/assistant，向前找边界
-    while recent and recent[0].get("role") == "tool":
-        recent = recent[1:]
-
-    new_messages = system_msgs
-    if first_user_idx is not None:
-        new_messages.append(non_system[first_user_idx])
-    new_messages.extend(recent)
-
-    removed = len(messages) - len(new_messages)
-    return new_messages, removed
-
-
-def _unit_start(messages, end_idx):
-    """包含 end_idx 的完整单位起点：单条，或 assistant(tool_calls)+tools。"""
-    if messages[end_idx].get("role") != "tool":
-        return end_idx
-    i = end_idx
-    while i > 0 and messages[i].get("role") == "tool":
-        i -= 1
-    if messages[i].get("role") == "assistant" and messages[i].get("tool_calls"):
-        return i
-    return end_idx
-
-
-def _cheap_summary(old_slice):
-    bits = []
-    for m in old_slice:
-        role = m.get("role")
-        c = m.get("content")
-        if role == "user" and isinstance(c, str) and c.strip() and m.get("name") != "context_summary":
-            bits.append("用户: " + c.strip().replace("\n", " ")[:200])
-        elif role == "assistant" and m.get("tool_calls"):
-            names = []
-            for tc in m["tool_calls"]:
-                fn = (tc.get("function") or {})
-                names.append(fn.get("name") or "")
-            bits.append("工具: " + ", ".join(n for n in names if n))
-    text = "之前的进展：\n" + "\n".join(bits[:30])
-    if len(text) > SUMMARY_MAX_CHARS:
-        text = text[:SUMMARY_MAX_CHARS]
-    return text
-
-
-def window_from_transcript(transcript, system_content, keep_recent_tokens=None):
-    """
-    从完整轨迹派生 API 窗口。不修改 transcript。
-    超出 keep_recent_tokens 的旧段变成 name=context_summary 的 user 消息。
-    """
-    keep = KEEP_RECENT_TOKENS if keep_recent_tokens is None else keep_recent_tokens
-    system_msg = {"role": "system", "content": system_content}
-    if not transcript:
-        return [system_msg]
-
-    kept_from = len(transcript)
-    tokens = 0
-    i = len(transcript) - 1
-    while i >= 0:
-        start = _unit_start(transcript, i)
-        batch = transcript[start:i + 1]
-        t = _estimate_tokens(batch)
-        if kept_from < len(transcript) and tokens + t > keep:
-            break
-        tokens += t
-        kept_from = start
-        i = start - 1
-
-    dropped = transcript[:kept_from]
-    kept = [dict(m) for m in transcript[kept_from:]]
-    window = [system_msg]
-    if dropped:
-        window.append({
-            "role": "user",
-            "name": "context_summary",
-            "content": _cheap_summary(dropped),
-        })
-    window.extend(kept)
-    return window
+        m["_keep_reasoning"] = True
+        used += len(r)
+    return used
 
 
 # ---------------------------------------------------------------------------
-# 总入口
+# 压缩 marker 与窗口
 # ---------------------------------------------------------------------------
-def plan(messages, used_tokens, limit, recent_keep=RECENT_KEEP) -> str:
-    """
-    预估将执行的动作（用于日志/预览）。
-    返回描述字符串。
-    """
-    if not messages or limit <= 0:
-        return "none"
-    percent = used_tokens / limit * 100
-    actions = []
-    if percent > OVERFLOW_RATIO * 100:
-        actions.append("sliding_window")
-    elif percent > SUMMARIZE_RATIO * 100:
-        actions.append("summarize_old")
-    # tool 截断始终可以做（轻量）
-    tool_count = len([m for m in messages if m.get("role") == "tool"])
-    if tool_count > recent_keep:
-        actions.append("trim_tools")
-    return ",".join(actions) if actions else "none"
-
-
-def apply(messages: list, used_tokens: int, limit: int,
-          llm_chat_fn=None, auto_summarize: bool = True,
-          recent_keep: int = RECENT_KEEP, budget: int = 0) -> tuple:
-    """
-    自动上下文管理入口。
-
-    参数：
-        messages: 完整 messages（含 system）
-        used_tokens: 上一次 LLM 调用的 prompt_tokens（不是累计值）
-        limit: context_limit
-        llm_chat_fn: 可选的 LLM callable（用于摘要）
-        auto_summarize: 是否启用摘要
-        recent_keep: 保留最近 K 轮
-        budget: 单次请求 prompt 预算，超出则加压。0 = 不启用预算档
-
-    返回：
-        (processed_messages, action_description)
-    """
-    if not messages or limit <= 0 or used_tokens <= 0:
-        return messages, "none"
-
-    actions = []
-    over_budget = budget > 0 and used_tokens > budget
-
-    tool_keep = 2 if over_budget else 6
-    arg_keep = 1 if over_budget else 2
-
-    messages, saved_tools = trim_tool_results(messages, keep_last=tool_keep)
-    if saved_tools > 0:
-        actions.append(f"trim_tools(saved {saved_tools} chars)")
-
-    messages, saved_args = trim_tool_call_args(messages, keep_last=arg_keep)
-    if saved_args > 0:
-        actions.append(f"trim_args(saved {saved_args} chars)")
-
-    if over_budget:
-        actions.append(f"over_budget({used_tokens}>{budget})")
-
-    est_tokens = _estimate_tokens(messages)
-
-    if auto_summarize and llm_chat_fn and est_tokens / limit * 100 > SUMMARIZE_RATIO * 100:
-        new_messages, summarized = _do_summarize(messages, llm_chat_fn, recent_keep)
-        if new_messages is not None:
-            messages = new_messages
-            actions.append(f"summarize_old({summarized} rounds)")
-            est_tokens = _estimate_tokens(messages)
-
-    if est_tokens / limit * 100 > OVERFLOW_RATIO * 100:
-        new_messages, removed = sliding_window(messages, recent_keep)
-        if removed > 0:
-            messages = new_messages
-            actions.append(f"sliding_window(removed {removed} msgs)")
-
-    return messages, (",".join(actions) if actions else "none")
-
-
-def _do_summarize(messages: list, llm_chat_fn, recent_keep: int) -> tuple:
-    """
-    执行摘要：把最旧的 N 轮合并成摘要。
-    返回 (new_messages_or_None, summarized_rounds)
-    """
-    system_msgs = [m for m in messages if m.get("role") == "system"]
-    non_system = [m for m in messages if m.get("role") != "system"]
-
-    if len(non_system) <= recent_keep + 2:
-        return None, 0  # 不够多，不值得摘要
-
-    # old = 除了 system 和最近 recent_keep 条
-    recent = non_system[-recent_keep:]
-    # 确保 recent 从 user 或 assistant 开始
-    while recent and recent[0].get("role") == "tool":
-        recent = recent[1:]
-
-    old_slice = non_system[:len(non_system) - len(recent)]
-    if not old_slice:
-        return None, 0
-
-    # 调 LLM 摘要
-    summary = summarize_old(messages, llm_chat_fn, old_slice)
-    if not summary:
-        return None, 0  # 摘要失败，降级（调用方只做 tool 截断）
-
-    # 构建新 messages
-    new_messages = list(system_msgs)
-    # 首条 user 保留（任务目标）
-    first_user = None
-    for m in old_slice:
-        if m.get("role") == "user":
-            first_user = m
-            break
-    if first_user:
-        new_messages.append(dict(first_user))
-
-    new_messages.append({
-        "role": "user",
-        "name": "context_summary",
-        "content": summary,
-    })
-
-    new_messages.extend(recent)
-
-    return new_messages, len(old_slice)
-
-
-# ===========================================================================
-# P1：append-only 窗口 + 结构化压缩
-#
-# 旧做法：每轮重新滑窗、裁旧工具结果 → 请求前缀每轮都变 → 前缀缓存失效，
-#        且更早的内容只剩"工具名"，模型失忆后反复重读同一文件。
-# 新做法：未到阈值时发送完整历史（前缀稳定，缓存命中）；到阈值才做一次低频的
-#        "结构化压缩"，把压缩结果作为 marker 消息追加进轨迹（可存盘、可恢复）。
-# ===========================================================================
-COMPACT_MARK = "context_compaction"   # marker 消息的 name
-COMPACT_SUMMARY_MAX = 7000            # 摘要正文上限（字符）
-COMPACT_INPUT_MAX = 60000             # 喂给摘要模型的历史文本上限（字符）
-
-estimate_tokens = _estimate_tokens
-
-
-COMPACT_PROMPT = """你在为一个命令行 agent 压缩对话历史。请输出"交接摘要"：另一个模型只看这份摘要加最近的消息，就能无缝接着干活，不用重读文件、不用重做已完成的事。
-
-要求：
-- 具体：保留路径、函数名、表名/字段名、列映射、数值、命令、端口、错误信息原文，不要写空话。
-- 区分"已验证的事实"和"猜测"。
-- 不要输出文件清单（系统会自动补）。
-- 总长度不超过 {max_chars} 字。
-
-按下列栏目输出（没有内容写"无"）：
-## 目标
-## 约束与用户已确认的决定
-## 已完成
-## 关键发现与踩过的坑
-## 当前状态
-## 下一步
-## 后续还要用到的关键事实（接口约定、表结构、列映射、解析规则等）"""
-
-
 def is_compaction(m) -> bool:
     return isinstance(m, dict) and m.get("name") == COMPACT_MARK
 
@@ -501,18 +168,38 @@ def live_slice(transcript):
     return marker, live
 
 
+def marker_text(marker) -> str:
+    """marker 渲染成发给模型的摘要正文（含固定的用户原话）。"""
+    text = "【此前对话的交接摘要】\n" + (marker.get("content") or "")
+    task = marker.get("task")
+    if task:
+        text += ("\n\n## 用户当前请求（原文，仍然有效）\n" + task)
+    return text
+
+
 def derive_window(transcript, system_content):
-    """append-only 窗口：[system] (+ 压缩摘要) + 其后的全部消息。不修改 transcript。"""
+    """[system] (+ 压缩摘要) + 其后的全部消息。不修改 transcript。"""
     marker, live = live_slice(transcript)
     window = [{"role": "system", "content": system_content}]
     if marker is not None:
-        window.append({
-            "role": "user",
-            "name": "context_summary",
-            "content": "【此前对话的交接摘要】\n" + (marker.get("content") or ""),
-        })
+        window.append({"role": "user", "name": SUMMARY_NAME, "content": marker_text(marker)})
     window.extend(dict(m) for m in live)
     return window
+
+
+# ---------------------------------------------------------------------------
+# 摘要用的辅助
+# ---------------------------------------------------------------------------
+def _unit_start(messages, end_idx):
+    """包含 end_idx 的完整单位起点：单条，或 assistant(tool_calls)+tools。"""
+    if messages[end_idx].get("role") != "tool":
+        return end_idx
+    i = end_idx
+    while i > 0 and messages[i].get("role") == "tool":
+        i -= 1
+    if messages[i].get("role") == "assistant" and messages[i].get("tool_calls"):
+        return i
+    return end_idx
 
 
 def _tool_call_brief(tc):
@@ -581,12 +268,16 @@ def _render_for_summary(prev_summary, old_slice):
         if role == "user":
             out.append("用户: " + c[:1500])
         elif role == "assistant":
+            # 模型的结论常常只写在思考里（读完文件直接调下一个工具），取思考末尾
+            r = reasoning_text(m).strip()
+            if r:
+                out.append("  思考末尾: " + r[-600:].replace("\n", " "))
             if c.strip():
-                out.append("助手: " + c.strip()[:700])
+                out.append("助手: " + c.strip()[:1000])
             for tc in (m.get("tool_calls") or []):
                 out.append("  调用: " + _tool_call_brief(tc))
         elif role == "tool":
-            out.append("  结果: " + c.strip().replace("\n", " ")[:350])
+            out.append("  结果: " + c.strip().replace("\n", " ")[:800])
     text = "\n".join(out)
     if len(text) > COMPACT_INPUT_MAX:
         head = text[: COMPACT_INPUT_MAX // 3]
@@ -596,9 +287,8 @@ def _render_for_summary(prev_summary, old_slice):
 
 
 def fallback_summary(prev_summary, old_slice):
-    """摘要模型不可用时的程序化兜底：用户目标 + 最近动作，比"只有工具名"强得多。"""
-    users = [m for m in old_slice if m.get("role") == "user"
-             and isinstance(m.get("content"), str) and m.get("name") not in (COMPACT_MARK, "context_summary")]
+    """摘要模型不可用时的程序化兜底：用户目标 + 最近动作。"""
+    users = [m for m in old_slice if is_real_user(m) and isinstance(m.get("content"), str)]
     lines = []
     if prev_summary:
         lines.append(prev_summary[:3000])
@@ -617,8 +307,56 @@ def fallback_summary(prev_summary, old_slice):
     return text[:COMPACT_SUMMARY_MAX]
 
 
+COMPACT_PROMPT = """你在为一个命令行 agent 压缩对话历史。请输出"交接摘要"：另一个模型只看这份摘要加最近的消息，就能无缝接着干活，不用重读文件、不用重做已完成的事。
+
+要求：
+- 具体：保留路径、函数名、表名/字段名、列映射、数值、命令、端口、错误信息原文，不要写空话。
+- 区分"已验证的事实"和"猜测"。
+- 不要输出文件清单（系统会自动补）。
+- 总长度不超过 {max_chars} 字。
+
+按下列栏目输出（没有内容写"无"）：
+## 目标
+## 约束与用户已确认的决定
+## 已完成
+## 关键发现与踩过的坑
+## 当前状态
+## 下一步
+## 后续还要用到的关键事实（接口约定、表结构、列映射、解析规则等）"""
+
+_IN_PLACE_SUFFIX = """
+
+【系统指令】上下文快满了，现在暂停任务，只做一件事：为上面的全部对话写交接摘要。
+不要调用任何工具，不要继续执行任务，直接输出摘要正文。"""
+
+
+def _collect_text(chunks):
+    """从 llm_chat_fn 的 chunk 流里拼出正文。出错返回 ''。工具调用忽略。"""
+    parts = []
+    for chunk in chunks:
+        t = chunk.get("type")
+        if t == "text":
+            parts.append(chunk.get("content") or "")
+        elif t == "error":
+            return ""
+    return "".join(parts).strip()
+
+
+def summarize_in_place(window, llm_chat_fn, tools=None):
+    """在现有窗口末尾追加压缩指令。前缀与上一次请求相同，缓存命中，摘要模型看得到全文。"""
+    if not llm_chat_fn or not window:
+        return ""
+    prompt = COMPACT_PROMPT.format(max_chars=COMPACT_SUMMARY_MAX - 1000) + _IN_PLACE_SUFFIX
+    msgs = list(window) + [{"role": "user", "name": NOTE_NAME, "content": prompt}]
+    try:
+        text = _collect_text(llm_chat_fn(msgs, tools=tools, max_tokens=4000, think=False))
+    except Exception:
+        return ""
+    return text[:COMPACT_SUMMARY_MAX - 800] if text else ""
+
+
 def summarize_structured(prev_summary, old_slice, llm_chat_fn):
-    """调摘要模型生成结构化摘要。失败返回 ''。"""
+    """把历史渲染成节选再摘要（窗口放不下时用）。失败返回 ''。"""
     if not llm_chat_fn or not old_slice:
         return ""
     msgs = [
@@ -626,58 +364,88 @@ def summarize_structured(prev_summary, old_slice, llm_chat_fn):
         {"role": "user", "content": _render_for_summary(prev_summary, old_slice)},
     ]
     try:
-        parts = []
-        for chunk in llm_chat_fn(msgs, max_tokens=4000, think=False):
-            t = chunk.get("type")
-            if t == "text":
-                parts.append(chunk["content"])
-            elif t == "error":
-                return ""
-        text = "".join(parts).strip()
+        text = _collect_text(llm_chat_fn(msgs, max_tokens=4000, think=False))
     except Exception:
         return ""
     return text[:COMPACT_SUMMARY_MAX - 800] if text else ""
 
 
-def compact(transcript, llm_chat_fn, keep_recent_tokens):
+def _pinned_task(old):
+    """old 里最近的用户原话。很短（如 /continue、继续）时连上一条一起带上。"""
+    users = [m for m in old if is_real_user(m) and isinstance(m.get("content"), str)]
+    if not users:
+        return ""
+    picked = [users[-1]["content"].strip()]
+    if len(picked[0]) < 40 and len(users) >= 2:
+        picked.insert(0, users[-2]["content"].strip())
+    text = "\n---\n".join(picked)
+    if len(text) > TASK_PIN_MAX:
+        text = text[:TASK_PIN_MAX] + "\n…（原话过长，已截断）"
+    return text
+
+
+# ---------------------------------------------------------------------------
+# 压缩
+# ---------------------------------------------------------------------------
+def compact(transcript, llm_chat_fn, keep_recent_tokens, window=None, tools=None, force=False):
     """
-    对 transcript 做一次压缩。成功返回 (marker_message, info)，无可压缩内容返回 (None, None)。
-    marker 需由调用方 append 进 transcript。保留最近约 keep_recent_tokens 的原文单位。
+    对 transcript 做一次压缩。成功返回 (marker_message, info)，没有可压缩内容返回 (None, None)。
+    marker 由调用方 append 进 transcript。
+
+    参数：
+        keep_recent_tokens: 尾部按完整单位保留的原文量（估算 token）
+        window: 上一次实际发出的窗口（已标好思考回传）。给了就先试"原窗口追加压缩指令"。
+                已经超限时传 None，直接走渲染节选。
+        tools: 原窗口请求带的工具表（前缀要一致才能命中缓存）
+        force: True 时省得少也压（超限后的被动压缩）
     """
     prev, live = live_slice(transcript)
-    if len(live) < 4:
+    if len(live) < 3:
         return None, None
+
     kept_from = len(live)
     tokens = 0
     i = len(live) - 1
     while i >= 0:
         start = _unit_start(live, i)
-        t = _estimate_tokens(live[start:i + 1])
+        t = estimate_tokens(live[start:i + 1])
         if kept_from < len(live) and tokens + t > keep_recent_tokens:
             break
         tokens += t
         kept_from = start
         i = start - 1
-    # 保证最近一条真实用户消息（当前任务）留在原文里
-    last_user = max((j for j, m in enumerate(live)
-                     if m.get("role") == "user" and m.get("name") not in (COMPACT_MARK, "context_summary")),
-                    default=None)
-    if last_user is not None and kept_from > last_user:
-        kept_from = last_user
-    if kept_from < 2:
+    if kept_from < 1:
         return None, None
+
     old = live[:kept_from]
     tail = old[-1]
     if not tail.get("id"):
         return None, None
-    before = _estimate_tokens(live) + (_estimate_tokens([{"content": prev.get("content")}]) if prev else 0)
+
+    prev_tokens = estimate_tokens([{"content": marker_text(prev)}]) if prev else 0
+    before = estimate_tokens(live) + prev_tokens
+    dropped_tokens = estimate_tokens(old)
+    if not force and dropped_tokens < COMPACT_MIN_GAIN:
+        return None, None
+
     prev_text = ((prev or {}).get("content") or "").split("\n\n## 文件清单")[0]
-    body = summarize_structured(prev_text, old, llm_chat_fn)
-    used_llm = bool(body)
+    method = "in_place"
+    body = summarize_in_place(window, llm_chat_fn, tools) if window else ""
     if not body:
+        method = "rendered"
+        body = summarize_structured(prev_text, old, llm_chat_fn)
+    if not body:
+        method = "fallback"
         body = fallback_summary(prev_text, old)
+
     files = collect_files(old, dict((prev or {}).get("files") or {"read": [], "written": []}))
     files = {k: list(v) for k, v in files.items()}
+
+    # 用户当前请求：落在被压缩段里就固定原文；还在保留段里就不用重复
+    task = _pinned_task(old) if last_real_user_index(live[kept_from:]) < 0 else ""
+    if not task and prev is not None and last_real_user_index(live) < 0:
+        task = prev.get("task") or ""
+
     marker = {
         "role": "user",
         "name": COMPACT_MARK,
@@ -685,6 +453,8 @@ def compact(transcript, llm_chat_fn, keep_recent_tokens):
         "covers_until": tail["id"],
         "files": files,
     }
-    after = _estimate_tokens(live[kept_from:]) + _estimate_tokens([marker])
+    if task:
+        marker["task"] = task
+    after = estimate_tokens(live[kept_from:]) + estimate_tokens([{"content": marker_text(marker)}])
     return marker, {"before": before, "after": after, "dropped": len(old),
-                    "used_llm": used_llm, "kept_tokens": tokens}
+                    "method": method, "kept_tokens": int(tokens)}

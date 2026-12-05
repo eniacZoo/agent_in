@@ -25,6 +25,7 @@ _COUNTERS = (
     "rounds", "reread", "repeat_calls", "truncations", "finish_length",
     "errors", "max_err_streak", "compactions", "prompt_total", "cache_hit",
     "peak_prompt", "requests", "stops",
+    "overflows", "stream_retries", "effort_downgrades", "empty_replies",
 )
 
 
@@ -93,4 +94,6 @@ class Telemetry:
             f"length 截断 {c['finish_length']}",
             f"工具错误 {c['errors']}（最长连续 {c['max_err_streak']}）  "
             f"prompt 峰值 {c['peak_prompt']}  自动停机 {c['stops']}",
+            f"超限重试 {c['overflows']}  流中断重试 {c['stream_retries']}  "
+            f"思考降档 {c['effort_downgrades']}  空回复 {c['empty_replies']}",
         ]

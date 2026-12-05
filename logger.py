@@ -101,11 +101,15 @@ def _now_iso():
     return datetime.now().strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3]
 
 
-_SILENT_TERMINAL_EVENTS = frozenset({"heartbeat_fail", "connection_lost", "llm_error"})
+_SILENT_TERMINAL_EVENTS = frozenset({"heartbeat_fail", "connection_lost", "llm_error", "context_overflow"})
+# 终端回显：off 只写日志文件（默认，界面已有对应提示）；error 只回显 ERROR；all 回显 WARN 和 ERROR
+_TERMINAL_ECHO = os.environ.get("LOG_TERMINAL", "off").lower()
 
 
 def _print_terminal(level, event, data):
-    """WARN/ERROR 输出到终端。"""
+    """WARN/ERROR 输出到终端（按 LOG_TERMINAL）。"""
+    if _TERMINAL_ECHO == "off" or (_TERMINAL_ECHO == "error" and level != "ERROR"):
+        return
     ts = datetime.now().strftime("%H:%M:%S")
     if level == "WARN":
         msg = "  " + _c("[!] [{}] {}".format(ts, event), _C_YELLOW)

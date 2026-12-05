@@ -182,7 +182,7 @@ def _cmd_save(state, _arg):
 
 def _cmd_status(state, _arg):
     print()
-    print(f"   version: {ui.APP_VERSION}")
+    print(f"   version: {ui.version.display()}")
     print(f"   turns: {state.turn}  |  session: {state.sid}")
     st = state.tracker.session_total() if state.tracker else {"prompt": 0, "completion": 0, "calls": 0}
     print(f"   本会话: prompt {ui.fmt_tokens(st['prompt'])} / completion {ui.fmt_tokens(st['completion'])}  ({st['calls']} calls)")
@@ -522,6 +522,20 @@ def _cmd_del(_state, arg):
         print(f"  {msg}")
 
 
+def _cmd_think(state, arg):
+    """/think [fold|stream|off]：思考显示方式。不带参数显示当前值。"""
+    a = (arg or "").strip().lower()
+    if not a:
+        print(f"  思考显示: {ui.THINK_VIEW}（fold 折叠成一行 / stream 流式全文 / off 不显示）")
+        return
+    if a not in ui.THINK_VIEWS:
+        print(f"  {_c('用法: /think fold|stream|off', _C_YELLOW)}")
+        return
+    ui.THINK_VIEW = a
+    loop.SHOW_REASONING = a != "off"
+    print(f"  {_c(ui.ICO_OK + ' 思考显示: ' + a, _C_GREEN)}")
+
+
 def _cmd_debug(state, arg):
     a = (arg or "").strip().lower()
     if a in ("on", "1", "true"):
@@ -597,5 +611,6 @@ _COMMANDS = {
     "/del": _cmd_del,
     "/read-skill": _cmd_read_skill,
     "/debug": _cmd_debug,
+    "/think": _cmd_think,
     "/clean": _cmd_clean,
 }
