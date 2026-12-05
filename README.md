@@ -1,6 +1,6 @@
 # agent_in
 
-离线优先的命令行 Agent。当前版本 **4.0.1「潮汐」**。
+离线优先的命令行 Agent。当前版本 **4.0.2「潮汐」**。
 
 agent_in 在你指定的工作目录里接任务，通过 OpenAI 兼容接口调用大模型，由模型自己读写文件、执行命令、用 Python 处理表格和文档、上网查资料、打开自己做的网页点一遍验收，一直做到任务完成，或者停下来请你拍板。
 
@@ -168,19 +168,19 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 | 工具 | 作用 |
 |------|------|
-| `read_file` | 读文本（带行号，单次最多 500 行）；xlsx / docx / pptx / pdf 返回结构摘要 |
+| `read_file` | 读文本（带行号，单次最多 500 行）；xlsx / docx / pptx / pdf 返回结构摘要，xlsx 还会标出可疑的高频值（疑似填充值） |
 | `write_file` | 新建、覆盖或追加文件；覆盖前自动备份并写明原行数 → 新行数，本回合刚写的文件被误整份替换会先拦下；写完 .py / .json / .js 自动做语法检查 |
 | `edit_file` | 精确替换，可一次提交多处，返回 diff |
 | `shell` | 执行命令（Windows 下是 PowerShell）；超过 15 秒自动转后台，不会被杀掉 |
 | `python` | 直接运行 Python 片段，自带 `vendor/` 里的包；脚本留在会话目录，改完用 `script=` 重跑 |
-| `job` | 查看后台任务的新输出，或停止它 |
+| `job` | 查看后台任务的新输出，或停止它；`action=port` 查谁占着某个端口，`kill=true` 一并结束 |
 | `glob`、`grep` | 找文件、搜内容（`grep` 的 path 可以是目录或单个文件，默认搜全部文本文件） |
 | `todo_write` | 多步任务的待办清单，压缩上下文后仍保留 |
 | `ask_user` | 需要你拍板时出选择题 |
 | `view_image` | 看图（模型支持视觉时） |
 | `web_search` | 搜索网页，返回标题、地址、摘要（见下方[网页](#网页)） |
 | `web_fetch` | 读网页正文：标题、段落、列表、表格、编号链接；`render=true` 用 Edge 执行脚本后再读；文件自动下载 |
-| `preview_page` | 验收自己做的网页：本地 html 或 http 地址，等加载和图表画完，可按步骤点按钮、填表单、拖拽、执行 JS 读状态，在 1440×900 与 390×844 截图，报告控制台错误、失败的请求和弹窗。只用系统 Edge，不依赖 Playwright |
+| `preview_page` | 验收自己做的网页：本地 html 或 http 地址，等加载和图表画完，可按步骤点按钮、填表单、拖拽、执行 JS 读状态，在 1440×900 与 390×844 截图，报告控制台错误、失败的请求、弹窗和表单当前值。只用系统 Edge，不依赖 Playwright |
 
 ### 网页
 
@@ -268,7 +268,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 - **流程技能**（`*.md`）：Excel、Word、PPT、PDF、网页（查资料、读网页、抓数据）、周报、翻译、数据拆分入库、数据管理系统、网页验收。模型按需用 `read_file` 读取；你可以用 `/read-skill 名称` 查看（旧名如 `读xlsx`、`excel` 也认）
 - **脚本技能**（`skills/<名字>/`）：由你用 `/use 名称 [参数]` 执行，首次执行前做静态扫描并请你确认
-- **建站脚手架**：`skills/templates/webapp/`（FastAPI + Vue 3 + ECharts，不需要构建）
+- **建站脚手架**：`skills/templates/webapp/`（Vue 3 + ECharts 前端，不需要构建；后端两份接口相同：FastAPI 版 `app.py`，和只用标准库的 `server.py`，`start.bat` 按本机能不能加载 FastAPI 自动选）
 
 办公和建站用到的第三方包都在 `vendor/`（openpyxl、pandas、python-docx、python-pptx、pypdf、FastAPI、Vue、ECharts 等，清单见 `vendor/README.md`），运行时自动加入 `PYTHONPATH`。程序会拒绝 `pip install`、`conda install`、`npm install`。
 

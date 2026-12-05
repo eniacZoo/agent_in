@@ -150,6 +150,36 @@ def _strip_tool_markup(text):
     return text[:m.start()].rstrip()
 
 
+_ACTION_INTENT = re.compile(r"\bactions?\b|\beval\b|\bdrag\b|拖拽|拖动|点击|点一下|填写|执行\s*JS|读.{0,6}(值|状态)", re.I)
+PREVIEW_STREAK_HINTS = (3, 6, 10)
+
+
+def preview_intent_note(args, thinking, streak):
+    """preview_page 没带 actions 时的提醒，按条件触发：
+    1) 这一轮的思考 / 正文里打算在页面上操作（eval、点击、拖拽……），调用却没带 actions。
+       实测原因：OpenRouter 上的 Qwen（wafer）把「整数参数后面跟数组参数」解析坏，模型先写 wait_ms
+       再写 actions 时 actions 整个丢掉；思考里写好了步骤，执行时参数里却没有。
+    2) 同一页面连续 3、6、10 次只截图。
+    其余情况返回空串，不加任何内容。"""
+    if not isinstance(args, dict):
+        return ""
+    url = str(args.get("url") or "")
+    if args.get("actions"):
+        streak.pop(url, None)
+        return ""
+    streak[url] = streak.get(url, 0) + 1
+    example = json.dumps({"url": url, "actions": [{"wait": 1000}, {"eval": "document.title"}]}, ensure_ascii=False)
+    if thinking and _ACTION_INTENT.search(thinking):
+        why = ("这次调用带了 wait_ms：这个接口会把 wait_ms 后面的 actions 弄丢。不要再传 wait_ms，"
+               "要等待就在 actions 里放 {\"wait\": 毫秒}。" if "wait_ms" in args else "")
+        return ("注意：你这一轮打算在页面上执行操作（actions / eval / 点击 / 拖拽），但工具收到的参数里没有 actions，"
+                "所以只打开页面截了图。" + why + "要执行就只传 url 和 actions，例如 " + example)
+    if streak[url] in PREVIEW_STREAK_HINTS:
+        return ("提示：同一个页面已经连续 {} 次只截图、没有带 actions。要核对数据或交互，用 actions，例如 ".format(streak[url])
+                + example)
+    return ""
+
+
 def _tool_sig(name, args):
     """(tool_name, args_hash[:12])，用于重复调用检测。"""
     raw = json.dumps(args, ensure_ascii=False, sort_keys=True).encode("utf-8")
@@ -566,6 +596,7 @@ def agent_loop(messages, work_dir, session_id="", verbose=True, initial_images=N
     _scratching = False
     length_retries = 0
     result_seen = {}
+    preview_streak = {}      # 同一页面连续几次 preview_page 没带 actions
     stop_reason = ""
     last_todo_key = None
     idle_rounds = 0
@@ -1052,6 +1083,11 @@ def agent_loop(messages, work_dir, session_id="", verbose=True, initial_images=N
                         _writes_this_turn += 1
             elif tool_name == "python" and python_script_counts(result):
                 _writes_this_turn += 1
+            if tool_name == "preview_page":
+                _note = preview_intent_note(tool_args, "".join(reasoning_parts) + "\n" + (current_text or ""),
+                                            preview_streak)
+                if _note:
+                    result = f"{result}\n{_note}"
             last_call_ok[_sig] = _is_tool_ok(result)
             tel.tool_result(bool(last_call_ok[_sig]))
             _digest = hashlib.sha1((result or "")[:4000].encode("utf-8", "replace")).hexdigest()[:12]

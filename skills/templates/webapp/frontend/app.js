@@ -1,4 +1,4 @@
-const { createApp } = Vue;
+const { createApp, markRaw } = Vue;
 
 createApp({
   data() {
@@ -18,7 +18,8 @@ createApp({
     async loadStats() {
       const data = await (await fetch("/api/stats")).json();
       const el = document.getElementById("chart");
-      this.chart = this.chart || echarts.init(el);
+      // ECharts 实例必须 markRaw：放进 Vue 响应式数据会被代理，图表内部异步更新时报 "Cannot read properties of undefined"
+      this.chart = this.chart || markRaw(echarts.init(el));
       this.chart.setOption({
         grid: { left: 40, right: 12, top: 16, bottom: 28 },
         xAxis: { type: "category", data: data.by_category.map(d => d.category || "未分类") },

@@ -137,7 +137,7 @@ SESSION_ID = ""   # 当前会话 id；execute() 每次刷新，决定 task_temp(
 JOBS = {}         # 后台任务注册表 job_id -> dict
 _job_seq = 0
 OFFICE_MAX_COLS = 80
-OFFICE_SUMMARY_MAX = 8000
+OFFICE_SUMMARY_MAX = 10000
 GLOB_MAX = 200
 GREP_PER_FILE = 20
 GREP_MAX = 100
@@ -407,14 +407,14 @@ BASE_TOOLS = [
                             "{\"eval\": \"JS expression\"} (returns its value, e.g. a count or text to verify). "
                             "Any step may add \"prompt\": text to answer a window.prompt() it triggers. Selectors are CSS (first visible match) or text=..., "
                             "e.g. [{\"fill\": \"#name\", \"value\": \"张三\"}, {\"click\": \"text=保存\"}, {\"wait_for\": \".toast\"}, "
-                            "{\"drag\": \".card\", \"to\": \".zone\"}, {\"eval\": \"document.querySelectorAll('.row').length\"}]."
+                            "{\"drag\": \".card\", \"to\": \".zone\"}, {\"eval\": \"document.querySelectorAll('.row').length\"}]. "
+                            "The page already waits for network idle plus 800 ms; for long animations put {\"wait\": 2000} first."
                         ),
                         "items": {"type": "object"},
                     },
-                    "wait_ms": {
-                        "type": "integer",
-                        "description": "Extra wait after load for charts and animations (default 800, max 10000).",
-                    },
+                    # 不再提供 wait_ms：OpenRouter 上的 Qwen（wafer）把「整数参数后面跟数组参数」解析坏，
+                    # 模型先写 wait_ms 再写 actions 时 actions 整个丢掉。等待改用 actions 里的 {"wait": ms}；
+                    # 传了 wait_ms 照样认（旧会话、别的模型）。
                 },
                 "required": ["url"],
             },
@@ -456,13 +456,15 @@ BASE_TOOLS = [
         "type": "function",
         "function": {
             "name": "job",
-            "description": "Manage background jobs started by shell/python. action=output returns the NEW output since the last check (wait_sec lets you wait for it to finish); action=kill stops the job and its child processes; action=list shows all jobs.",
+            "description": "Manage background jobs started by shell/python. action=output returns the NEW output since the last check (wait_sec lets you wait for it to finish); action=kill stops the job and its child processes; action=list shows all jobs; action=port shows which process listens on a TCP port, and with kill=true stops it (use before restarting a server, so an old process does not keep answering).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["output", "kill", "list"]},
-                    "job_id": {"type": "string", "description": "e.g. j1 (not needed for list)"},
+                    "action": {"type": "string", "enum": ["output", "kill", "list", "port"]},
+                    "job_id": {"type": "string", "description": "e.g. j1 (for output / kill)"},
                     "wait_sec": {"type": "integer", "description": "For output: wait up to this many seconds (max 120) for the job to finish."},
+                    "port": {"type": "integer", "description": "For port: the TCP port, e.g. 8321."},
+                    "kill": {"type": "boolean", "description": "For port: stop the listening process(es) and their children."},
                 },
                 "required": ["action"],
             },
@@ -852,6 +854,74 @@ def _xlsx_used_bounds(ws):
     return max_r, max_c
 
 
+_PLACEHOLDER_TEXT = frozenset({"-", "/", "—", "--", "无", "na", "n/a", "null", "none", "#n/a", "#div/0!",
+                               "#value!", "#ref!", "?", "？", "待定", "不详"})
+XLSX_FLAG_MAX_ROWS = 20000
+_XLSX_ID_HEADER = re.compile(r"编号|编码|序列|代码|号$|号[（(]|ID|日期|时间|年份|年度|月份|date|time|year", re.I)
+
+
+def _xlsx_norm(v):
+    """单元格值归一：去空白和 Excel 文本数字前导的 '，能转数字就转成数字。"""
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return float(v)
+    s = str(v).strip().lstrip("'").strip()
+    if not s:
+        return None
+    try:
+        return float(s.replace(",", ""))
+    except ValueError:
+        return s
+
+
+def _xlsx_value_flags(ws, used_r, used_c, limit=6):
+    """找「某个值出现得特别多」的列：数值列里一个值占到 5% 以上（且至少 20 次、列里不同值多于 5 个），
+    或文本占位符（-、/、#DIV/0!…）出现 5 次以上。返回最多 limit 条说明。"""
+    if not used_r or used_r < 30 or not used_c:
+        return []
+    last = min(used_r, XLSX_FLAG_MAX_ROWS)
+    headers = {}
+    try:
+        for c, v in enumerate(next(ws.iter_rows(min_row=1, max_row=1, max_col=used_c, values_only=True)), 1):
+            if v not in (None, ""):
+                headers[c] = str(v).strip().replace("\n", " ")[:16]
+    except StopIteration:
+        pass
+    cols = [dict() for _ in range(used_c + 1)]
+    for row in ws.iter_rows(min_row=2, max_row=last, max_col=used_c, values_only=True):
+        for c, v in enumerate(row, 1):
+            if isinstance(v, str) and v.startswith("="):
+                continue
+            n = _xlsx_norm(v)
+            if n is None:
+                continue
+            cols[c][n] = cols[c].get(n, 0) + 1
+    out = []
+    for c in range(1, used_c + 1):
+        counts = cols[c]
+        filled = sum(counts.values())
+        if filled < 30:
+            continue
+        head = headers.get(c, "")
+        name = "{}列 {}".format(_col_letter(c), head).strip()
+        numeric = sum(k for v, k in counts.items() if isinstance(v, float))
+        if numeric >= filled * 0.8 and len(counts) > 5 and not _XLSX_ID_HEADER.search(head):
+            val, k = max(((v, k) for v, k in counts.items() if isinstance(v, float)), key=lambda x: x[1])
+            # 编号、日期一类的列（大整数或 8 位日期）同值多是同一批次，不算可疑
+            id_like = val == int(val) and (abs(val) >= 1e7 or 19000101 <= val <= 21001231)
+            if k >= 20 and k >= filled * 0.05 and not id_like:
+                shown = int(val) if val == int(val) else round(val, 4)
+                out.append((k / filled, "{}={} ×{}（{:.0%}）".format(name, shown, k, k / filled)))
+        for v, k in counts.items():
+            if isinstance(v, str) and v.lower() in _PLACEHOLDER_TEXT and k >= 5:
+                out.append((k / filled, "{}=「{}」 ×{}".format(name, v, k)))
+    out.sort(key=lambda x: -x[0])
+    return [t for _, t in out[:limit]]
+
+
 def _summarize_xlsx(path):
     _ensure_vendor()
     try:
@@ -890,6 +960,9 @@ def _summarize_xlsx(path):
                     shown += 1
                 if shown >= 15:
                     break
+            flags = _xlsx_value_flags(ws, used_r, used_c)
+            if flags:
+                lines.append("  高频值（可能是默认值或填充值，汇总统计前先核实）：" + "；".join(flags))
         lines.append("不要用 max_column 扫全表，本摘要列已封顶。")
         text = "\n".join(lines)
         if len(text) > OFFICE_SUMMARY_MAX:
@@ -1812,6 +1885,9 @@ def _format_preview_payload(payload):
     excerpt = (payload.get("excerpt") or "").strip()
     if excerpt:
         lines.append("visible_text（桌面页，节选）:\n" + excerpt[:1500])
+    fields = payload.get("fields") or []
+    if fields:
+        lines.append("表单当前值（visible_text 里看不到输入框的值，以这里为准）: " + "；".join(fields)[:1200])
     if _vision_enabled():
         for name in ("desktop", "mobile"):
             path = shots.get(name)
@@ -1974,14 +2050,18 @@ def _exec_web_fetch(args):
     if save_as or kind == "binary":
         dest = _resolve_path(str(save_as)) if save_as else Path(out_dir) / _download_name(r)
         dest.parent.mkdir(parents=True, exist_ok=True)
+        backup = None
+        if save_as and dest.is_file() and not tool_guard.is_under_temp(str(dest), WORK_DIR):
+            backup = _backup_before_overwrite(dest)     # 和 write_file 一样：覆盖前先备份
         dest.write_bytes(r["data"])
         size = len(r["data"])
         status_note = "" if r["status"] < 400 else "（注意：HTTP {}）".format(r["status"])
         hint = "用 read_file 读（xlsx/docx/pptx/pdf 会给结构摘要），图片用 view_image" if kind == "binary" \
             else "用 read_file 查看"
-        return "OK: 已下载 {}（{} 字节，{}）{}{}。{}".format(
+        return "OK: 已下载 {}（{} 字节，{}）{}{}。{}{}".format(
             dest, size, r["content_type"] or "未知类型", status_note,
-            "，内容被截断（超过 10MB）" if r.get("truncated") else "", hint)
+            "，内容被截断（超过 10MB）" if r.get("truncated") else "", hint,
+            "。覆盖了原有文件，旧版本已备份：{}".format(backup) if backup else "")
 
     text_raw, cs = web.decode(r["data"], r["content_type"])
     charset = charset or cs
@@ -2063,6 +2143,8 @@ def _exec_web_search(args):
 
 def _exec_job(args):
     action = str(args.get("action") or "output").lower()
+    if action == "port":
+        return _exec_port(args)
     if action == "list":
         if not JOBS:
             return "(没有后台任务)"
@@ -2089,7 +2171,105 @@ def _exec_job(args):
         text = _cap_output(text, job.id)
         state = "已结束 exit {}".format(job.returncode) if job.ended is not None else "仍在运行"
         return "[{} {}]\n{}\n日志: {}".format(jid, state, text, job.log_path)
-    return "Error: action 应为 output / kill / list"
+    return "Error: action 应为 output / kill / list / port"
+
+
+# ---------------------------------------------------------------------------
+# job action=port：谁在监听某个端口；kill=true 时结束它（重启服务前清掉残留进程）
+# ---------------------------------------------------------------------------
+_SYSTEM_IMAGES = frozenset({"system", "system idle process", "svchost.exe", "lsass.exe", "services.exe",
+                            "wininit.exe", "csrss.exe", "smss.exe", "winlogon.exe", "spoolsv.exe"})
+
+
+def _listening_pids(port):
+    """返回在 TCP 端口 port 上监听的 PID 列表。"""
+    pids = set()
+    try:
+        if sys.platform == "win32":
+            out = subprocess.run(["netstat", "-ano"], capture_output=True, timeout=15).stdout
+            for line in _decode_bytes(out).splitlines():
+                parts = line.split()
+                if len(parts) >= 5 and parts[0].upper() == "TCP" and parts[3].upper() == "LISTENING":
+                    if parts[1].rsplit(":", 1)[-1] == str(port) and parts[4].isdigit():
+                        pids.add(int(parts[4]))
+        else:
+            out = subprocess.run(["lsof", "-nP", "-iTCP:%d" % port, "-sTCP:LISTEN", "-t"],
+                                 capture_output=True, timeout=15).stdout
+            pids.update(int(x) for x in _decode_bytes(out).split() if x.isdigit())
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return sorted(pids)
+
+
+def _process_name(pid):
+    try:
+        if sys.platform == "win32":
+            out = subprocess.run(["tasklist", "/FI", "PID eq %d" % pid, "/FO", "CSV", "/NH"],
+                                 capture_output=True, timeout=10).stdout
+            text = _decode_bytes(out).strip()
+            if text.startswith('"'):
+                return text.split('","')[0].strip('"')
+            return ""
+        out = subprocess.run(["ps", "-p", str(pid), "-o", "comm="], capture_output=True, timeout=10).stdout
+        return _decode_bytes(out).strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def _job_of_pid(pid):
+    """这个 PID 是不是本会话某个后台任务（或它的子进程）。"""
+    parent = _parent_of(pid)
+    for job in JOBS.values():
+        if job.proc is not None and job.proc.pid in (pid, parent):
+            return job.id
+    return ""
+
+
+def _exec_port(args):
+    try:
+        port = int(args.get("port"))
+    except (TypeError, ValueError):
+        return "Error: 需要 port（端口号），例如 {\"action\": \"port\", \"port\": 8321}"
+    if not 1 <= port <= 65535:
+        return "Error: 端口号不对：{}".format(port)
+    pids = _listening_pids(port)
+    if not pids:
+        return "端口 {} 没有进程在监听，可以直接启动服务。".format(port)
+    rows = []
+    for pid in pids:
+        jid = _job_of_pid(pid)
+        rows.append((pid, _process_name(pid), jid))
+    desc = "；".join("PID {} {}{}".format(p, n or "?", "（本会话任务 {}）".format(j) if j else "") for p, n, j in rows)
+    if not args.get("kill"):
+        return ("端口 {} 有 {} 个进程在监听：{}。要结束它们再重启服务，用 {{\"action\": \"port\", \"port\": {}, \"kill\": true}}。"
+                "提醒：Windows 上 http.server 默认允许端口复用，旧进程没停掉时新服务也能启动，请求却可能落到旧进程上。").format(
+                    port, len(rows), desc, port)
+    if port < 1024:
+        return "Error: 不结束 1024 以下端口（系统服务）的进程：{}".format(desc)
+    protected = set(_protected_pids())
+    done, skipped = [], []
+    for pid, name, _j in rows:
+        if pid in protected or pid <= 4 or (name or "").lower() in _SYSTEM_IMAGES:
+            skipped.append("PID {} {}".format(pid, name or "?"))
+            continue
+        try:
+            if sys.platform == "win32":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=15)
+            else:
+                os.kill(pid, 9)
+            done.append("PID {} {}".format(pid, name or "?"))
+        except (OSError, subprocess.TimeoutExpired) as e:
+            skipped.append("PID {}（{}）".format(pid, e))
+    for _ in range(30):
+        if not _listening_pids(port):
+            break
+        time.sleep(0.1)
+    left = _listening_pids(port)
+    msg = "已结束：{}".format("、".join(done) or "无")
+    if skipped:
+        msg += "；没有结束：{}".format("、".join(skipped))
+    msg += "。端口 {} 现在{}。".format(port, "空闲" if not left else "仍被 PID {} 占用".format(left))
+    return msg
 
 
 def _exec_todo_write(args):

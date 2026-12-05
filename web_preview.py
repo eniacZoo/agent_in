@@ -361,6 +361,41 @@ _FIND_JS = r"""
 """
 
 
+# 页面上可见表单控件的当前值。innerText 不含输入框里的值，不附上的话模型会以为输入框是空的
+_FIELDS_JS = r"""
+(function(){
+  function vis(e){ const r=e.getBoundingClientRect(), s=getComputedStyle(e);
+    return r.width>0 && r.height>0 && s.visibility!=='hidden' && s.display!=='none'; }
+  function clean(s){ return (s || '').replace(/[\s　]+/g, ' ').trim(); }
+  function label(e){
+    if (e.labels && e.labels.length) return clean(e.labels[0].innerText);
+    const a = e.getAttribute('aria-label') || e.getAttribute('placeholder') || e.getAttribute('name') || e.id;
+    if (a) return clean(a);
+    const tr = e.closest('tr');
+    if (tr && tr.cells && tr.cells.length) return clean(tr.cells[0].innerText);
+    const p = e.parentElement;
+    if (e.tagName !== 'SELECT' && p && p !== document.body) {
+      const t = clean(p.innerText); if (t && t.length <= 30) return t;
+    }
+    return '';
+  }
+  const out = [];
+  for (const e of document.querySelectorAll('input, select, textarea')) {
+    if (out.length >= 40) break;
+    const t = (e.type || '').toLowerCase();
+    if (t === 'hidden' || t === 'file' || t === 'submit' || t === 'button' || !vis(e)) continue;
+    let v;
+    if (t === 'checkbox' || t === 'radio') v = e.checked ? '已勾选' : '未勾选';
+    else if (t === 'password') v = e.value ? '******' : '';
+    else if (e.tagName === 'SELECT') v = e.selectedIndex >= 0 ? e.options[e.selectedIndex].text.trim() : '';
+    else v = e.value;
+    out.push((label(e) || e.tagName.toLowerCase()).slice(0, 30) + '=' + String(v).slice(0, 60));
+  }
+  return out;
+})()
+"""
+
+
 def _js_str(s):
     return json.dumps(str(s), ensure_ascii=False)
 
@@ -583,7 +618,27 @@ def _http_json(url, method="GET", timeout=5):
         return json.loads(r.read().decode("utf-8"))
 
 
+def sweep_stale_profiles(max_age=3600):
+    """删掉上次没删干净的临时 profile（浏览器退出慢时 rmtree 会失败），只动一小时以前的。"""
+    root = tempfile.gettempdir()
+    now = time.time()
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return
+    for name in names:
+        if not (name.startswith("agentin_cdp_") or name.startswith("agentin_edge_")):
+            continue
+        p = os.path.join(root, name)
+        try:
+            if now - os.path.getmtime(p) > max_age:
+                shutil.rmtree(p, ignore_errors=True)
+        except OSError:
+            pass
+
+
 def launch(exe, profile):
+    sweep_stale_profiles()
     args = [exe, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
             "--disable-extensions", "--disable-sync", "--disable-background-networking",
             "--disable-component-update", "--mute-audio", "--hide-scrollbars", "--log-level=3",
@@ -671,7 +726,7 @@ def shutdown(proc, profile):
             proc.wait(timeout=5)
         except Exception:
             pass
-    for _ in range(15):
+    for _ in range(30):
         shutil.rmtree(profile, ignore_errors=True)
         if not os.path.exists(profile):
             break
@@ -726,6 +781,7 @@ def main(argv):
     ws = None
     steps, shots = [], {}
     title, excerpt = "", ""
+    fields = []
     page = None
     try:
         proc, ws_url = launch(exe, profile)
@@ -749,6 +805,7 @@ def main(argv):
                 try:
                     title = page.evaluate("document.title") or ""
                     excerpt = page.evaluate("document.body ? document.body.innerText.slice(0, 3000) : ''") or ""
+                    fields = page.evaluate(_FIELDS_JS) or []
                 except CDPError:
                     pass
             path = os.path.join(out, name + ".png")
@@ -771,6 +828,7 @@ def main(argv):
         "engine": "cdp",
         "title": title,
         "excerpt": excerpt,
+        "fields": fields,
         "errors": page.errors[:20],
         "network": page.network[:20],
         "dialogs": page.dialogs[:10],

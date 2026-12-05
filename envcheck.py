@@ -101,8 +101,8 @@ def prompt_section(info=None):
         lines.append(
             "- vendor/ 是按 Python {} 编译的，与当前 Python {} 不匹配：含原生扩展的包（{}）import 会失败，"
             "所以 read_file 读 docx/pptx、FastAPI/pydantic、pandas/numpy 都不可用；openpyxl 等纯 Python 包照常可用。"
-            "不要去找别的 Python、不要 pip、不要改 PYTHONPATH 绕开。要写后端就用标准库 http.server + sqlite3"
-            "（前端的 vue/echarts 静态文件照样从 vendor/web 复制）。".format(
+            "不要去找别的 Python、不要 pip、不要改 PYTHONPATH 绕开。要写后端就用 skills/templates/webapp/backend/server.py"
+            "（标准库 http.server + sqlite3，接口和 FastAPI 版一样；前端的 vue/echarts 照样从 vendor/web 复制）。".format(
                 info["vendor_version"], info["python"], pk))
     if info["browser"]:
         lines.append("- 浏览器：{}。preview_page（截图、点击、填表、拖拽、执行 JS）和 web_fetch render=true 可用。"
