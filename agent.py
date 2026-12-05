@@ -27,6 +27,7 @@ import providers
 import session
 import usage
 import loop
+import envcheck
 import commands
 import heartbeat
 import taskdir
@@ -129,6 +130,8 @@ def run_single(prompt, work_dir, model=None, image_paths=None, resume=None, sess
                     safe_mode=tools.SAFE_MODE, context_limit=loop.CONTEXT_LIMIT,
                     capability=llm.CAPABILITY, connected=True,
                     thinking=config.get("reasoning_effort", "low"))
+    for w in envcheck.warnings():
+        ui.print_warning(w)
     print(f"{ui.prompt_str()}{prompt}")
     ui.turn_start(1, sid)
 
@@ -239,6 +242,8 @@ def run_interactive(work_dir, model=None, resume=None, session_id=None, probe=No
                     safe_mode=tools.SAFE_MODE, context_limit=loop.CONTEXT_LIMIT,
                     capability=llm.CAPABILITY, connected=ok,
                     thinking=config.get("reasoning_effort", "low"))
+    for w in envcheck.warnings():
+        ui.print_warning(w)
 
     sid, messages, total_prompt, total_completion, leaf_id = _load_resume(resume, session_id)
     _sweep_temp(work_dir, sid)

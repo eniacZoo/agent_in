@@ -1,6 +1,6 @@
 # agent_in
 
-离线优先的命令行 Agent。当前版本 **4.0.0「潮汐」**。
+离线优先的命令行 Agent。当前版本 **4.0.1「潮汐」**。
 
 agent_in 在你指定的工作目录里接任务，通过 OpenAI 兼容接口调用大模型，由模型自己读写文件、执行命令、用 Python 处理表格和文档、上网查资料、打开自己做的网页点一遍验收，一直做到任务完成，或者停下来请你拍板。
 
@@ -112,7 +112,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
   ── 4 轮 · 38.4s · 上下文 21K/128K · 输入 72.5K（缓存 64%）· 输出 910 · $0.0061 ──
 ```
 
-- **● 一行是工具调用，⎿ 是结果**。`edit_file` 显示带行号的 diff，`write_file` 在确认前预览前几行
+- **● 一行是工具调用，⎿ 是结果**。`edit_file` 显示带行号的 diff，`write_file` 先预览前几行
 - **思考默认折叠成一行**，只显示用时和字数。想看全文用 `/think stream`，不想看用 `/think off`
 - **等待模型、思考中、生成工具参数时**，当前行是一条实时状态（耗时、字数、第几轮、上下文占用），长时间思考不会像卡住
 - **回复按行渲染 Markdown**：标题、加粗、行内代码、列表、代码块，表格按中文显示宽度对齐
@@ -169,18 +169,18 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 | 工具 | 作用 |
 |------|------|
 | `read_file` | 读文本（带行号，单次最多 500 行）；xlsx / docx / pptx / pdf 返回结构摘要 |
-| `write_file` | 新建、覆盖或追加文件；覆盖已有文件前会请你确认 |
+| `write_file` | 新建、覆盖或追加文件；覆盖前自动备份并写明原行数 → 新行数，本回合刚写的文件被误整份替换会先拦下；写完 .py / .json / .js 自动做语法检查 |
 | `edit_file` | 精确替换，可一次提交多处，返回 diff |
 | `shell` | 执行命令（Windows 下是 PowerShell）；超过 15 秒自动转后台，不会被杀掉 |
 | `python` | 直接运行 Python 片段，自带 `vendor/` 里的包；脚本留在会话目录，改完用 `script=` 重跑 |
 | `job` | 查看后台任务的新输出，或停止它 |
-| `glob`、`grep` | 找文件、搜内容 |
+| `glob`、`grep` | 找文件、搜内容（`grep` 的 path 可以是目录或单个文件，默认搜全部文本文件） |
 | `todo_write` | 多步任务的待办清单，压缩上下文后仍保留 |
 | `ask_user` | 需要你拍板时出选择题 |
 | `view_image` | 看图（模型支持视觉时） |
 | `web_search` | 搜索网页，返回标题、地址、摘要（见下方[网页](#网页)） |
 | `web_fetch` | 读网页正文：标题、段落、列表、表格、编号链接；`render=true` 用 Edge 执行脚本后再读；文件自动下载 |
-| `preview_page` | 验收自己做的网页：本地 html 或 http 地址，等加载和图表画完，可按步骤点按钮、填表单，在 1440×900 与 390×844 截图，报告控制台错误和失败的请求 |
+| `preview_page` | 验收自己做的网页：本地 html 或 http 地址，等加载和图表画完，可按步骤点按钮、填表单、拖拽、执行 JS 读状态，在 1440×900 与 390×844 截图，报告控制台错误、失败的请求和弹窗。只用系统 Edge，不依赖 Playwright |
 
 ### 网页
 
@@ -278,7 +278,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 agent_in 是个人工具，安全措施够日常使用，不是沙箱：
 
-- `SAFE_MODE` 默认开：危险 shell 命令、写出工作目录、覆盖已有文件、多处替换，执行前请你确认；不交互的单次任务里一律拒绝
+- `SAFE_MODE` 默认开：危险 shell 命令、写出工作目录、多处替换，执行前请你确认；不交互的单次任务里一律拒绝
+- 覆盖工作目录里的文件不逐次确认，覆盖前自动备份到任务临时目录的 `backups/`（每个文件留最近 5 份），结果里写明原行数和新行数
 - 规则在 `rules/dangerous_shell.json` 与 `rules/sensitive_paths.json`，可自行增减
 - 中高风险操作的审批结果（放行、确认、拒绝、阻断）按月写入 `logs/audit_*.jsonl`
 - **局限**：`python` 工具，以及 shell 里运行的 Python 脚本，不经过路径守卫。处理重要文件前请自行备份，或让模型先复制一份再改
@@ -338,7 +339,8 @@ agent_in/
 ├── llm.py              OpenAI 兼容客户端：流式、工具调用、思考、错误分类
 ├── tools.py            14 个工具
 ├── web.py              读网页、搜索、Edge 渲染
-├── web_preview.py      preview_page 用的固定验收脚本
+├── web_preview.py      preview_page 用的固定验收脚本（标准库驱动 Edge 的 DevTools 协议）
+├── envcheck.py         启动自检：vendor 与 Python 版本、Edge、node
 ├── ui.py               终端界面
 ├── commands.py         斜杠命令
 ├── update.py           增量更新
@@ -371,7 +373,7 @@ agent_in/
 4.0 起只在网络层失败时出现（DNS、代理、TLS、接口地址不通）。鉴权、模型名、额度等问题会直接给出状态码和原因。
 
 **读 xlsx / docx 时报 DLL 加载失败或导入失败？**
-`vendor/` 的原生扩展只适配 Python 3.14，请用 3.14 启动 `agent.py`。
+`vendor/` 的原生扩展只适配 Python 3.14，请用 3.14 启动 `agent.py`。启动时会自检：版本不一致会在横幅下提示，并告诉模型哪些包用不了（读 docx/pptx、FastAPI、pandas 等），让它改用标准库方案，不去折腾环境。`preview_page` 和 `web_fetch render=true` 只需要系统里有 Edge，跟 Python 版本无关。
 
 **输入 agent_tide 提示找不到命令？**
 要在运行 `install.ps1` **之后新开**的 PowerShell 窗口里用；Windows Terminal 里新开标签页仍找不到时，把整个终端关掉再开。

@@ -14,7 +14,9 @@ taskdir.py — 任务临时目录的生命周期（P4，叶子模块，仅 stdli
 
 规则：
   * 每个会话一个目录；恢复会话沿用同一目录（session_id 不变）。
-  * 回合结束默认清理（保留 KEEP_NAMES 和 run/）。
+  * 回合结束只清 jobs/（已停掉的后台任务日志）。脚本、截图、备份、网页存档留到会话结束：
+    下一回合的追问常常还要用（自己写的验收脚本、截图对比、覆盖前的备份）。
+  * /clean now 清掉除 KEEP_NAMES 以外的全部；sweep() 按最后活动时间清过期目录。
   * sweep(): 最后活动超过 ttl_days 的任务目录、旧版 temp/ 平铺文件一并清理；
     正在运行/恢复的会话（protect）不动。
 """
@@ -23,7 +25,8 @@ import shutil
 import time
 
 KEEP_NAMES = ("todo.json", "plan.md", "task_notes.md", ".active")
-ASSET_DIRS = ("run",)  # 会话资产：回合结束不删
+ASSET_DIRS = ("run",)  # 会话资产：clean_task 默认不删
+TURN_END_DROP = ("jobs",)  # 回合结束只清这些
 SUBDIRS = ("jobs", "out", "run")
 _SCRIPT_EXTS = (".py", ".ps1", ".bat", ".cmd")
 _SAFE_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
@@ -151,9 +154,10 @@ def run_scripts_note(work_dir, session_id, limit=20):
     return "\n本会话已有脚本（要改就 edit_file，不要另写一份）：\n" + lines
 
 
-def clean_task(work_dir, session_id, drop_all=False, keep_assets=True):
+def clean_task(work_dir, session_id, drop_all=False, keep_assets=True, turn_end=False):
     """清理任务目录遗留项（默认保留 KEEP_NAMES 和 run/）。
 
+    turn_end=True：回合结束用，只删 TURN_END_DROP（jobs/ 日志），其余都留着。
     keep_assets=False 时连 run/ 一起删（/clean now）。
     drop_all=True 整个目录删除。
     返回 (删除项数, 释放字节)。"""
@@ -166,6 +170,8 @@ def clean_task(work_dir, session_id, drop_all=False, keep_assets=True):
         shutil.rmtree(d, ignore_errors=True)
         return 1, freed
     for name in os.listdir(d):
+        if turn_end and name not in TURN_END_DROP:
+            continue
         if name in KEEP_NAMES:
             continue
         if keep_assets and name in ASSET_DIRS:

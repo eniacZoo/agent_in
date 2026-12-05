@@ -57,8 +57,8 @@ def load_shell_rules():
             "rules": [
                 {"id": "format_volume", "pattern": r"(?i)\bFormat-Volume\b",
                  "severity": "CRITICAL", "desc": "格式化磁盘"},
-                {"id": "ps_rm_recurse", "pattern": r"(?i)(Remove-Item|\bri\b)[^\n|;]*-(Recurse|Force)",
-                 "severity": "HIGH", "desc": "PowerShell 递归/强制删除"},
+                {"id": "ps_rm_recurse", "pattern": r"(?i)(Remove-Item|\bri\b)[^\n|;]*\s-r(?:ecurse|ecurs|ecur|ecu|ec|e)?\b",
+                 "severity": "HIGH", "desc": "PowerShell 递归删除"},
                 {"id": "del_s", "pattern": r"(?i)\b(del|erase)\s+/[sS]",
                  "severity": "HIGH", "desc": "cmd 递归删除"},
                 {"id": "rm_rf", "pattern": r"\brm\s+(-[a-z]*[rR][a-z]*\s+)?-?[a-z]*[fF]",
@@ -194,6 +194,10 @@ def _is_inside_quotes(pos, quoted_spans):
 # ---------------------------------------------------------------------------
 # 逃逸检测
 # ---------------------------------------------------------------------------
+# $( 后面紧跟变量、只有属性/索引/方法调用（无空白、管道、分号）：$($_.Line.Trim( / $($x.Count / $($r[0].Name
+_PS_VAR_SUBEXPR = re.compile(r"^\$[\w:]+(?:\.\w+|\[[^\]\s;|]*\]|\(\s*)*$")
+
+
 def _find_evasions(cmd, rules_data):
     """
     检测 shell 逃逸/混淆技术。
@@ -204,7 +208,10 @@ def _find_evasions(cmd, rules_data):
     quoted_spans = _get_quoted_spans(cmd)
 
     # 1) 命令替换: $(...) 或 `...`（非引号内）
+    #    PowerShell 的 "$($_.LineNumber)"、$($x.Count) 是取变量/属性的子表达式，不是执行命令，不算逃逸
     for m in re.finditer(r"\$\(([^)]*)\)", cmd):
+        if _PS_VAR_SUBEXPR.match(m.group(1)):
+            continue
         if not _is_inside_quotes(m.start(), quoted_spans):
             findings.append({
                 "type": "command_substitution",

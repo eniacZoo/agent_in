@@ -18,6 +18,7 @@ context.py — 上下文窗口与压缩（叶子模块，零本地依赖）
 依赖注入 llm_chat_fn，不 import llm。
 """
 import json
+import re
 
 
 # ---------------------------------------------------------------------------
@@ -112,31 +113,45 @@ def last_real_user_index(msgs, default=-1):
 # ---------------------------------------------------------------------------
 def mark_turn_reasoning(window, budget_chars=REASONING_KEEP_CHARS):
     """
-    给当前回合（最后一条真实用户消息之后）的 assistant 标记要回传的思考。
-    从新到旧累加，超出 budget_chars 就停。最新一条单独就超预算时，只回传首尾节选（纯文本）。
-    只改 window 里的副本。返回回传的思考字符数。
+    给当前回合（最后一条真实用户消息之后）的 assistant 标记要回传的思考。只改 window 里的副本。
+    返回回传的思考字符数。
+
+    分档截断，保住缓存：按回合内思考的累计字符位置切，切点只在新思考累计跨过 budget/3 时才往后挪一档。
+    逐条"从新到旧填满预算"每轮都会让最早那条思考掉出去，请求前缀每轮都变，缓存从那里起全部失效；
+    分档后几轮才变一次，回传量保持在 [2/3 budget, budget) 之间。
+    最新一条单独就超预算时，只回传它的首尾节选（纯文本）。
     """
     budget = int(budget_chars or 0)
     if budget <= 0:
         return 0
     start = last_real_user_index(window) + 1
-    used = 0
-    for m in reversed(window[start:]):
+    items = []          # (消息, 思考全文, 在回合内的起始字符位置)
+    pos = 0
+    for m in window[start:]:
         if m.get("role") != "assistant":
             continue
         r = reasoning_text(m)
         if not r:
             continue
-        if used == 0 and len(r) > budget:
-            head = budget // 3
-            tail = budget - head
-            m["_reasoning_send"] = r[:head] + "\n…（中间思考已省略）…\n" + r[-tail:]
+        items.append((m, r, pos))
+        pos += len(r)
+    if not items:
+        return 0
+    newest, newest_r, _ = items[-1]
+    if len(newest_r) > budget:
+        head = budget // 3
+        tail = budget - head
+        newest["_reasoning_send"] = newest_r[:head] + "\n…（中间思考已省略）…\n" + newest_r[-tail:]
+        newest["_keep_reasoning"] = True
+        return budget
+    total = pos
+    step = max(budget // 3, 1)
+    cut = 0 if total <= budget else ((total - budget) // step + 1) * step
+    used = 0
+    for m, r, p in items:
+        if p >= cut or m is newest:     # 最新一条（未超预算）总是回传
             m["_keep_reasoning"] = True
-            return budget
-        if used + len(r) > budget:
-            break
-        m["_keep_reasoning"] = True
-        used += len(r)
+            used += len(r)
     return used
 
 
@@ -168,12 +183,21 @@ def live_slice(transcript):
     return marker, live
 
 
+MARKER_HEAD = ("【交接摘要 · 程序自动生成】\n"
+               "上下文满了，程序把之前的对话压缩成了下面这份摘要。这不是用户发来的新消息：不要回复它，"
+               "不要从头再来，也不要重做已完成的事；按「当前状态」「下一步」接着做。\n\n")
+
+
 def marker_text(marker) -> str:
-    """marker 渲染成发给模型的摘要正文（含固定的用户原话）。"""
-    text = "【此前对话的交接摘要】\n" + (marker.get("content") or "")
-    task = marker.get("task")
-    if task:
-        text += ("\n\n## 用户当前请求（原文，仍然有效）\n" + task)
+    """marker 渲染成发给模型的摘要正文（含固定的用户原话：最初任务 + 最近一次要求）。"""
+    text = MARKER_HEAD + (marker.get("content") or "")
+    origin = (marker.get("origin") or "").strip()
+    task = (marker.get("task") or "").strip()
+    if origin and task and origin != task:
+        text += ("\n\n## 用户最初的任务（原文，压缩前已收到，仍然有效）\n" + origin
+                 + "\n\n## 用户最近一次的要求（原文，压缩前已收到，正在处理，优先）\n" + task)
+    elif origin or task:
+        text += ("\n\n## 用户的任务（原文，压缩前已收到，正在处理，仍然有效）\n" + (task or origin))
     return text
 
 
@@ -311,6 +335,7 @@ COMPACT_PROMPT = """你在为一个命令行 agent 压缩对话历史。请输�
 
 要求：
 - 具体：保留路径、函数名、表名/字段名、列映射、数值、命令、端口、错误信息原文，不要写空话。
+- 用户给过的参数、阈值、规则、口径（年限、金额、笔数、比例、角色权限、风格要求等）逐条原样写进「约束与用户已确认的决定」，一条都不能丢，也不要改写成概括。
 - 区分"已验证的事实"和"猜测"。
 - 不要输出文件清单（系统会自动补）。
 - 总长度不超过 {max_chars} 字。
@@ -370,18 +395,49 @@ def summarize_structured(prev_summary, old_slice, llm_chat_fn):
     return text[:COMPACT_SUMMARY_MAX - 800] if text else ""
 
 
-def _pinned_task(old):
-    """old 里最近的用户原话。很短（如 /continue、继续）时连上一条一起带上。"""
-    users = [m for m in old if is_real_user(m) and isinstance(m.get("content"), str)]
-    if not users:
+_SYS_NOTE = re.compile(r"^\s*（系统提示：[^）]*）\s*")
+_CONTINUE_WORDS = re.compile(
+    r"^\s*(/continue|/c|继续|请继续|接着做|接着来|接着|继续做|继续吧|好的?继续|go on|continue|keep going|ok|好|好的|嗯)"
+    r"[\s。.!！~，,]*$", re.I)
+
+
+def _user_text(m):
+    """用户原话：去掉程序拼在前面的（系统提示：…）。"""
+    c = m.get("content")
+    if not isinstance(c, str):
         return ""
-    picked = [users[-1]["content"].strip()]
-    if len(picked[0]) < 40 and len(users) >= 2:
-        picked.insert(0, users[-2]["content"].strip())
-    text = "\n---\n".join(picked)
+    return _SYS_NOTE.sub("", c).strip()
+
+
+def _is_continuation(text):
+    """"继续"、"/continue" 这类只是让接着做的消息，不算新的要求。"""
+    return not text or bool(_CONTINUE_WORDS.match(text))
+
+
+def _cap_pin(text):
     if len(text) > TASK_PIN_MAX:
-        text = text[:TASK_PIN_MAX] + "\n…（原话过长，已截断）"
+        return text[:TASK_PIN_MAX] + "\n…（原话过长，已截断）"
     return text
+
+
+def _pinned_task(old):
+    """old 里最近一条真正的要求（跳过"继续"之类）。没有返回 ''。"""
+    for m in reversed(old):
+        if is_real_user(m):
+            t = _user_text(m)
+            if not _is_continuation(t):
+                return _cap_pin(t)
+    return ""
+
+
+def _origin_task(msgs):
+    """会话最初的任务：第一条像样的用户要求（跳过 hi、继续 这类短句）。"""
+    texts = [_user_text(m) for m in msgs if is_real_user(m)]
+    texts = [t for t in texts if not _is_continuation(t)]
+    for t in texts:
+        if len(t) >= 15:
+            return _cap_pin(t)
+    return _cap_pin(texts[0]) if texts else ""
 
 
 # ---------------------------------------------------------------------------
@@ -441,10 +497,13 @@ def compact(transcript, llm_chat_fn, keep_recent_tokens, window=None, tools=None
     files = collect_files(old, dict((prev or {}).get("files") or {"read": [], "written": []}))
     files = {k: list(v) for k, v in files.items()}
 
-    # 用户当前请求：落在被压缩段里就固定原文；还在保留段里就不用重复
-    task = _pinned_task(old) if last_real_user_index(live[kept_from:]) < 0 else ""
-    if not task and prev is not None and last_real_user_index(live) < 0:
-        task = prev.get("task") or ""
+    # 固定用户原话，两份：
+    #   origin：会话最初的任务，一直沿用（追问、"继续"之后原始需求里的参数和规则也不会丢）
+    #   task：最近一次真正的要求；还在保留段里就不重复，"继续"不算新要求
+    prev_task = (prev or {}).get("task") or ""
+    origin = (prev or {}).get("origin") or prev_task or _origin_task(old)
+    kept_user = any(is_real_user(m) and not _is_continuation(_user_text(m)) for m in live[kept_from:])
+    task = "" if kept_user else (_pinned_task(old) or prev_task)
 
     marker = {
         "role": "user",
@@ -453,6 +512,8 @@ def compact(transcript, llm_chat_fn, keep_recent_tokens, window=None, tools=None
         "covers_until": tail["id"],
         "files": files,
     }
+    if origin:
+        marker["origin"] = origin
     if task:
         marker["task"] = task
     after = estimate_tokens(live[kept_from:]) + estimate_tokens([{"content": marker_text(marker)}])

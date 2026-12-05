@@ -1,5 +1,23 @@
 # Changelog
 
+## 4.0.1 — 2026-12-05
+
+修复用 Qwen 27B 和 DeepSeek 4.1 flash 各跑一遍「设备分层管理系统」时暴露的问题：误覆盖、压缩后丢需求、PowerShell 把文件写成乱码、浏览器验收在本机用不了等。
+
+- write_file：本回合刚写过的文件被整个替换、开头又对不上时先拦下（多半是分段写忘了 mode="append"），确实要替换须显式 mode="overwrite"；覆盖前自动备份到任务临时目录，结果写明「原 N 行 → 现 M 行」，内容少了一半以上会提醒。工作目录内覆盖不再逐次确认，长任务不再停在确认框上等人
+- 写入后语法检查：write_file / edit_file 写完 .py、.json 自动检查，装了 node 时 .js 也查（浏览器 ES module 按 module 查），文件被截断能当场发现
+- preview_page 改用标准库 + 系统 Edge 的 DevTools 协议，不再依赖 Playwright / greenlet，任何 Python 版本都能用；新增 drag（HTML5 拖放和鼠标拖动库都行）、eval（读页面状态）、hover 步骤；页面弹出的 alert / confirm / prompt 自动处理并报告（prompt 可用 "prompt" 指定填写内容）
+- web_fetch render=true 改走同一个引擎：新版 Edge 的 msedge.exe 只是启动器，--dump-dom 拿不到输出，现在只作兜底
+- 启动自检：检测 vendor 编译版本与当前 Python 是否一致、有没有 Edge 和 node，写进系统提示，并在启动时提醒。模型不用再花十几轮排查 Python 环境、找别的解释器或自己写浏览器脚本
+- 压缩：除了最近一次的要求，还一直钉住用户最初的任务原文；「继续」「/continue」这类消息不再顶掉原来的要求，追问之后参数、阈值、规则也不会从摘要里消失。摘要开头写明是程序生成的、不是用户新消息（Qwen 曾把它当成用户重发、从头再规划）；摘要要求逐条保留用户给的参数与规则
+- 思考回传按档截断：切点几轮才挪一次，不再每轮都让请求前缀变化、缓存从那里全部失效
+- 回合结束只清后台任务日志，模型自己写的验收脚本、截图、备份留到会话结束，追问时不用重写
+- shell：PowerShell 每条命令先切到 UTF-8（Get-Content | Set-Content 不再把中文写成乱码，管道里 python 的中文输出也不乱）；在 PowerShell 里用 heredoc（<<EOF）直接提示改用 python 工具；子进程有 AGENT_HOME 环境变量
+- grep：path 可以是单个文件（以前必定返回 no matches）；不给 glob 时搜全部文本文件（以前默认不搜 .js / .html / .css）；从工作目录根往下搜时跳过 temp/
+- skills 路径：系统提示写明程序目录；read_file 写 skills/xxx.md 在工作目录找不到时回退到程序目录（/dir 切换目录后不再找不到 skill）
+- 安全规则误报：删除单个文件的 Remove-Item -Force 不再当递归删除拦截；PowerShell 的 "$($_.LineNumber)" 这类取属性的子表达式不再当命令替换
+- 去掉模型漏进正文的工具调用标记（Qwen 偶尔在正文末尾吐出 <parameter name=...>）
+
 ## 4.0.0「潮汐」— 2026-12-05
 
 大版本，也是稳定版本。上下文像潮水，随任务涨起，到线就退：Qwen xhigh 长任务不再撑爆上下文，超限能自己恢复；终端改成「工具一行、结果一行」，思考折叠，回复渲染 Markdown；之后的修复以 4.0.x 增量补丁发布。

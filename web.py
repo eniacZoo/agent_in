@@ -402,10 +402,70 @@ def find_edge():
 
 
 def render(url, wait_ms=6000, timeout=60):
-    """Edge 无头模式执行页面脚本后导出 DOM。返回 (html, error)。"""
+    """Edge 无头模式执行页面脚本后导出 DOM。返回 (html, error)。
+
+    先走 DevTools 协议（和 preview_page 同一个引擎，等网络空闲再取 DOM）；
+    不行再退回 --dump-dom。有些 Edge 版本的 msedge.exe 只是启动器，--dump-dom 拿不到任何输出。"""
     edge = find_edge()
     if not edge:
         return None, "本机找不到 Edge，不能渲染脚本页面"
+    html, err = _render_cdp(edge, url, wait_ms)
+    if html is not None:
+        return html, None
+    if err and err.startswith("Edge 也打不开"):
+        return None, err
+    html2, err2 = _render_dump_dom(edge, url, wait_ms, timeout)
+    if html2 is not None:
+        return html2, None
+    return None, err2 or err
+
+
+_ERR_CODE = re.compile(r"\b(ERR_[A-Z_]{4,})\b")
+
+
+def _error_page(out):
+    """Edge 自己的错误页（无法访问此页面）：id="main-frame-error"，正文带 ERR_XXX。是就返回说明。"""
+    code = _ERR_CODE.search(out)
+    if code and ('id="main-frame-error"' in out or len(re.sub(r"<[^>]+>", "", out)) < 3000):
+        return f"Edge 也打不开这个页面（{code.group(1)}）"
+    return None
+
+
+def _render_cdp(edge, url, wait_ms):
+    try:
+        import web_preview as wp
+    except Exception as e:
+        return None, f"渲染引擎加载失败：{e}"
+    profile = tempfile.mkdtemp(prefix="agentin_cdp_")
+    proc = ws = None
+    try:
+        proc, ws_url = wp.launch(edge, profile)
+        ws = wp.WebSocket(ws_url)
+        page = wp.Page(ws)
+        for dom in ("Page", "Runtime", "Network"):
+            page.call(dom + ".enable")
+        page.call("Network.setUserAgentOverride", {"userAgent": UA})
+        try:
+            wp.open_url(page, url, 1366, 900, False, min(int(wait_ms), 2500))
+        except wp.CDPError as e:
+            m = _ERR_CODE.search(str(e))
+            if m:
+                return None, f"Edge 也打不开这个页面（{m.group(1)}）"
+            return None, str(e)[:300]
+        out = page.evaluate("document.documentElement ? document.documentElement.outerHTML : ''") or ""
+        if not out.strip():
+            return None, "Edge 没有输出页面"
+        bad = _error_page(out)
+        return (None, bad) if bad else (out, None)
+    except Exception as e:
+        return None, f"Edge 渲染失败：{str(e)[:200]}"
+    finally:
+        if ws:
+            ws.close()
+        wp.shutdown(proc, profile)
+
+
+def _render_dump_dom(edge, url, wait_ms, timeout):
     profile = tempfile.mkdtemp(prefix="agentin_edge_")
     cmd = [edge, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
            "--disable-extensions", "--disable-sync", "--log-level=3", "--mute-audio",
@@ -419,15 +479,19 @@ def render(url, wait_ms=6000, timeout=60):
         return None, f"Edge 启动失败：{e}"
     finally:
         shutil.rmtree(profile, ignore_errors=True)
+        if os.path.exists(profile):          # 启动器把活交给了别的进程，它还占着 profile
+            try:
+                import web_preview as wp
+                wp._kill_by_profile(profile)
+            except Exception:
+                pass
+            shutil.rmtree(profile, ignore_errors=True)
     out = p.stdout.decode("utf-8", "replace")
     if not out.strip():
         err = p.stderr.decode("utf-8", "replace").strip()[:300]
         return None, "Edge 没有输出页面" + (f"：{err}" if err else "")
-    # Edge 自己的错误页（无法访问此页面）：id="main-frame-error"，正文带 ERR_XXX
-    code = re.search(r"\b(ERR_[A-Z_]{4,})\b", out)
-    if code and ('id="main-frame-error"' in out or len(re.sub(r"<[^>]+>", "", out)) < 3000):
-        return None, f"Edge 也打不开这个页面（{code.group(1)}）"
-    return out, None
+    bad = _error_page(out)
+    return (None, bad) if bad else (out, None)
 
 
 # ---------------------------------------------------------------------------

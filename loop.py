@@ -33,6 +33,7 @@ import debug
 import providers
 import telemetry
 import taskdir
+import envcheck
 import todo as todo_mod
 
 
@@ -63,18 +64,19 @@ DEFAULT_SYSTEM_PROMPT = """你是一个极简 CLI Agent，运行在用户的本�
 规则：
 1. 简洁，直接执行，不要寒暄
 2. 先读后改：改文件前先 read_file
-3. 路径相对于工作目录：{work_dir}
+3. 路径相对于工作目录：{work_dir}。程序目录（skills/、vendor/ 所在）是 {agent_home}，不在工作目录里；shell 里可用 $env:AGENT_HOME
 4. 当前 shell 是 {shell}。PowerShell 下多条命令用 `;` 分隔，不要用 `&&` 或 `&`，不要用 `cd /d`，用 `Set-Location`。Windows 列目录用 Get-ChildItem。不要用 shell 做删除，除非用户明确要求。草稿、探查脚本、笔记只放本任务临时目录 task_temp（见下方）。用户要的 html/xlsx/docx/pptx/pdf 写到指定路径（可在工作目录外，会先确认），写完就停。长任务的进展写进 task_temp 里的 task_notes.md
 5. 用户提到图片时先 view_image
 6. 完成后用 1-2 句话总结
-7. 办公文件先 read_file 对应流程（不要一次读完全部）：skills/xlsx.md、skills/docx.md、skills/pptx.md、skills/pdf.md；查资料、读网页 skills/网页.md。周报见 skills/周报转docx.md（先读 docx.md）；翻译见 skills/翻译.md（PDF 先读 pdf.md）。表格拆分入库见 skills/数据拆分入库.md；可编辑的数据展示系统见 skills/数据管理系统.md；页面验收见 skills/网页验收.md。包在 vendor/，shell 和 python 工具已带 PYTHONPATH。禁止 pip/npm/conda install。不要虚构 skill 工具。探结构只把摘要写入 task_notes.md，写一份脚本再跑，报错就 edit_file 改脚本再用 python 的 script= 重跑，不要把整表整文打进对话
-8. 声称做完之前必须有工具输出当证据（跑过、对过数量、用 preview_page 打开过页面）。不要自己写 Playwright。没有证据就不要说完成
+7. 办公文件先 read_file 对应流程（不要一次读完全部；skill 文件在程序目录的 skills 文件夹，read_file 写 skills/xxx.md 也能直接读到，文里的 skills/templates、vendor/ 都指程序目录）：skills/xlsx.md、skills/docx.md、skills/pptx.md、skills/pdf.md；查资料、读网页 skills/网页.md。周报见 skills/周报转docx.md（先读 docx.md）；翻译见 skills/翻译.md（PDF 先读 pdf.md）。表格拆分入库见 skills/数据拆分入库.md；可编辑的数据展示系统见 skills/数据管理系统.md；页面验收见 skills/网页验收.md。包在 vendor/，shell 和 python 工具已带 PYTHONPATH。禁止 pip/npm/conda install。不要虚构 skill 工具。探结构只把摘要写入 task_notes.md，写一份脚本再跑，报错就 edit_file 改脚本再用 python 的 script= 重跑，不要把整表整文打进对话
+8. 声称做完之前必须有工具输出当证据（跑过、对过数量、用 preview_page 打开过页面）。不要自己写 Playwright / CDP / 截图脚本，用 preview_page。没有证据就不要说完成
 9. 排障先用工具验证假设，确认原因后再改代码
 10. 校验失败时修解析或修数据，禁止把校验改成恒为真来换一份通过的报告
 11. 探查脚本和大输出只放本任务临时目录 task_temp（见下方），不要写进交付目录。短 Python 用 python 工具，不要用 shell 里的 python -c。超过三步先用 todo_write；要用户拍板时用 ask_user，推荐项放第一个。用户输入 /continue 时，从交接摘要的下一步接着做，不要从头再来
 12. 用户要长期跑的服务写成 start 脚本；不要只靠后台 job，退出本程序会停掉 job
 13. 网上查资料：web_search 找网址，web_fetch 读正文（内容靠脚本生成的页面加 render=true，文件会下载到任务目录）。不要自己写 urllib / requests / curl 抓网页。内网离线时搜索不可用，请用户给网址
-14. 自己做的网页用 preview_page 验收：静态 html 直接给文件路径；有后端先起服务再给 http 地址；表单、按钮用 actions 点一遍，看 failed_requests 和 console_errors"""
+14. 自己做的网页用 preview_page 验收：静态 html 直接给文件路径；有后端先起服务再给 http 地址；表单、按钮用 actions 点一遍（拖拽用 {{"drag": 源, "to": 目标}}，读页面状态用 {{"eval": "JS 表达式"}}），看 failed_requests 和 console_errors
+15. 改文件只用 edit_file / write_file，不要用 Set-Content、Out-File、> 重写源文件。大文件能一次写完就一次写完；分段写时后面每段都要 mode="append"。"""
 
 _OFFICE_DISCIPLINE = """
 ## 办公任务纪律
@@ -133,6 +135,19 @@ def ledger_block():
     lines = "\n".join(f"- {x}" for x in TURN_LEDGER)
     return ("\n\n## 本会话已完成的操作（这些已经做过，不要重复做，也不要重复校验）\n"
             + lines)
+
+
+_TOOL_MARKUP = re.compile(r"(?m)^[ \t]*<(?:/?parameter\b|/?tool_call>|/?function[=>])")
+
+
+def _strip_tool_markup(text):
+    """去掉模型漏进正文的工具调用标记（Qwen 偶尔在正文末尾吐出 <parameter name=...>）。"""
+    if not text or "<" not in text:
+        return text
+    m = _TOOL_MARKUP.search(text)
+    if not m:
+        return text
+    return text[:m.start()].rstrip()
 
 
 def _tool_sig(name, args):
@@ -516,9 +531,11 @@ def agent_loop(messages, work_dir, session_id="", verbose=True, initial_images=N
     LAST_TELEMETRY = tel
     system_prompt = os.environ.get(
         "SYSTEM_PROMPT",
-        DEFAULT_SYSTEM_PROMPT.format(work_dir=work_dir, shell=tools.shell_name()),
+        DEFAULT_SYSTEM_PROMPT.format(work_dir=work_dir, shell=tools.shell_name(), agent_home=tools.AGENT_HOME),
     )
     system_prompt += _OFFICE_DISCIPLINE
+    system_prompt += envcheck.prompt_section()
+    tools.begin_turn()
     system_prompt += ledger_block()
     _task_dir = taskdir.task_dir(work_dir, session_id or "default")
     system_prompt += task_temp_section(work_dir, session_id or "default")
@@ -700,11 +717,11 @@ def agent_loop(messages, work_dir, session_id="", verbose=True, initial_images=N
         return window, base_len
 
     def _finish_cleanup():
-        """待办都完成时停掉后台任务，并清掉本回合的临时文件。run/ 脚本留在本会话。"""
+        """待办都完成时停掉后台任务，清掉它们的日志。脚本、截图、备份留到会话结束（下一回合常要用）。"""
         if todo_mod.unfinished(todo_mod.load(_task_dir)):
             return
         tools.kill_all_jobs()
-        n, freed = taskdir.clean_task(work_dir, session_id or "default")
+        n, freed = taskdir.clean_task(work_dir, session_id or "default", turn_end=True)
         if n and verbose:
             ui.print_note(f"已清理临时文件 {n} 项，释放 {taskdir.fmt_bytes(freed)}")
 
@@ -789,7 +806,7 @@ def agent_loop(messages, work_dir, session_id="", verbose=True, initial_images=N
         disp.finish()
         elapsed = time.time() - t0
         total_elapsed += elapsed
-        current_text = "".join(text_parts).strip()
+        current_text = _strip_tool_markup("".join(text_parts).strip())
         if debug.ENABLED:
             if reasoning_parts:
                 debug.emit("THINK", {"content": "".join(reasoning_parts)[:4000]})

@@ -10,7 +10,7 @@
       {"id": "redir_disk", "pattern": ">{1,2}\\s*/dev/(sd|nvme|hd)", "severity": "CRITICAL", "desc": "重定向到磁盘"},
       {"id": "fork_bomb", "pattern": ":\\(\\)\\s*\\{\\s*:\\|:&\\s*\\}", "severity": "CRITICAL", "desc": "fork 炸弹"},
       {"id": "rm_rf_root", "pattern": "\\brm\\s+(-[a-zA-Z]*\\s+)*/\\s*$", "severity": "CRITICAL", "desc": "删除根目录"},
-      {"id": "ps_rm_recurse", "pattern": "(?i)(Remove-Item|\\bri\\b)[^\\n|;]*-(Recurse|Force)", "severity": "HIGH", "desc": "PowerShell 递归/强制删除"},
+      {"id": "ps_rm_recurse", "pattern": "(?i)(Remove-Item|\\bri\\b)[^\\n|;]*\\s-r(?:ecurse|ecurs|ecur|ecu|ec|e)?\\b", "severity": "HIGH", "desc": "PowerShell 递归删除"},
       {"id": "del_s", "pattern": "(?i)\\b(del|erase)\\s+/[sS]", "severity": "HIGH", "desc": "cmd 递归删除"},
       {"id": "rd_s", "pattern": "(?i)\\b(rd|rmdir)\\s+/[sS]", "severity": "HIGH", "desc": "cmd 递归删目录"},
       {"id": "rm_rf", "pattern": "\\brm\\s+(-[a-zA-Z]*[rR][a-zA-Z]*\\s+)?-[a-zA-Z]*[fF]", "severity": "HIGH", "desc": "递归强制删除"},

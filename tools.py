@@ -16,6 +16,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import locale
@@ -200,7 +201,7 @@ BASE_TOOLS = [
         "type": "function",
         "function": {
             "name": "write_file",
-            "description": "Create a new file or overwrite an existing file with the given content. Parent directories are created automatically. For a large file (> ~150 lines) write the first part, then add the rest with mode=append in several calls, so one call never hits the output limit.",
+            "description": "Create a file, or replace an existing one (the old version is backed up first). Parent directories are created automatically. Write a whole file in ONE call when it fits (up to ~600 lines / 25K chars). Only for a bigger file: write the first part, then add each next part with mode=\"append\". Replacing a file you already wrote earlier in this turn is refused unless you pass mode=\"overwrite\" explicitly (this catches a forgotten mode=append). .py/.json/.js files are syntax-checked after writing.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -215,7 +216,7 @@ BASE_TOOLS = [
                     "mode": {
                         "type": "string",
                         "enum": ["overwrite", "append"],
-                        "description": "overwrite (default) replaces the file; append adds content to the end (creates the file if missing).",
+                        "description": "Omit for a new file. append adds content to the end (creates the file if missing). overwrite replaces the whole file; pass it explicitly to replace a file you wrote earlier in this turn.",
                     },
                 },
                 "required": ["path", "content"],
@@ -336,7 +337,7 @@ BASE_TOOLS = [
         "type": "function",
         "function": {
             "name": "grep",
-            "description": "Search file contents under the working directory. pattern is a regex; invalid regex is treated as a literal.",
+            "description": "Search file contents under the working directory. pattern is a regex; invalid regex is treated as a literal. path may be a directory or a single file. Without glob every text file is searched (temp/ is skipped unless you point path into it).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -346,11 +347,11 @@ BASE_TOOLS = [
                     },
                     "glob": {
                         "type": "string",
-                        "description": "File glob (default *.{py,md,txt,json,csv})",
+                        "description": "Optional file filter such as *.js or *.{py,html}. Default: all text files.",
                     },
                     "path": {
                         "type": "string",
-                        "description": "Directory to search (default: working directory)",
+                        "description": "Directory or single file to search (default: working directory)",
                     },
                 },
                 "required": ["pattern"],
@@ -387,7 +388,7 @@ BASE_TOOLS = [
         "type": "function",
         "function": {
             "name": "preview_page",
-            "description": "Check a page you built: open it in the system Edge browser, wait until it has loaded and charts have drawn, optionally run interaction steps, then screenshot at 1440x900 and 390x844. Returns title, visible text, console errors, failed network requests and each step's result; screenshots are attached for vision models. A static .html file can be given as a path (no server needed); for apps with a backend, start the server first and pass http://127.0.0.1:<port>/. Do not write your own Playwright script or install a browser. If Edge is missing or the page does not open, report the reason and stop.",
+            "description": "Check a page you built: open it in the system Edge browser (headless, no Playwright needed), wait until it has loaded and charts have drawn, optionally run interaction steps, then screenshot at 1440x900 and 390x844. Returns title, visible text, console errors, failed network requests, native dialogs (alert/confirm/prompt are auto-accepted) and each step's result; screenshots are attached for vision models. A static .html file can be given as a path (no server needed); for apps with a backend, start the server first and pass http://127.0.0.1:<port>/ (hash routes like /#/view work). Do not write your own Playwright/CDP/screenshot script or install a browser. If Edge is missing or the page does not open, report the reason and stop.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -400,9 +401,13 @@ BASE_TOOLS = [
                         "description": (
                             "Optional steps run on the desktop page before its screenshot, in order. Each item is one of: "
                             "{\"click\": selector}, {\"fill\": selector, \"value\": text}, {\"press\": key, \"selector\": optional}, "
-                            "{\"select\": selector, \"value\": option}, {\"check\": selector}, {\"wait\": ms}, "
-                            "{\"wait_for\": selector}, {\"scroll\": \"bottom\" or pixels}. Selectors are CSS or text=..., "
-                            "e.g. [{\"fill\": \"#name\", \"value\": \"张三\"}, {\"click\": \"text=保存\"}, {\"wait_for\": \".toast\"}]."
+                            "{\"select\": selector, \"value\": option}, {\"check\": selector}, {\"hover\": selector}, {\"wait\": ms}, "
+                            "{\"wait_for\": selector}, {\"scroll\": \"bottom\"|\"top\"|pixels}, "
+                            "{\"drag\": source_selector, \"to\": target_selector} (HTML5 drag-and-drop or mouse-drag libraries), "
+                            "{\"eval\": \"JS expression\"} (returns its value, e.g. a count or text to verify). "
+                            "Any step may add \"prompt\": text to answer a window.prompt() it triggers. Selectors are CSS (first visible match) or text=..., "
+                            "e.g. [{\"fill\": \"#name\", \"value\": \"张三\"}, {\"click\": \"text=保存\"}, {\"wait_for\": \".toast\"}, "
+                            "{\"drag\": \".card\", \"to\": \".zone\"}, {\"eval\": \"document.querySelectorAll('.row').length\"}]."
                         ),
                         "items": {"type": "object"},
                     },
@@ -721,8 +726,12 @@ def _security_gate(tool_name, args, confirm_fn, input_fn, session_id):
             return blocked
 
     if tool_name == "write_file":
+        # 覆盖工作目录内的文件不再逐次确认（4.0.1）：写入前自动备份，结果里写明原行数 → 新行数，
+        # 本回合刚写过的文件被整个替换还会先拦一次（见 _exec_write_file）。逐次确认挡不住误覆盖
+        # （确认框里看不出是把 476 行换成了 120 行），却会让无人值守的长任务停在那里等。
+        # 工作目录外的写入、覆盖仍由上面的 assess_call 走确认。
         path = _resolve_path(args.get("path", ""))
-        if not tool_guard.is_under_temp(str(path), WORK_DIR):
+        if not _within_workdir(path) and not tool_guard.is_under_temp(str(path), WORK_DIR):
             blocked = _apply_verdict(
                 tool_guard.assess_overwrite(str(path)),
                 tool_name, "file_write", confirm_fn, input_fn, session_id)
@@ -953,10 +962,37 @@ def _summarize_pdf(path):
     return "\n".join(lines)[:OFFICE_SUMMARY_MAX]
 
 
+AGENT_HOME = os.path.dirname(os.path.abspath(__file__))
+
+
+def _skill_fallback(raw):
+    """skills/xxx.md 在工作目录里找不到时，回退到程序目录的 skills/（/dir 切换后常见）。"""
+    s = str(raw or "").strip().strip("\"'").replace("\\", "/")
+    if s.startswith("./"):
+        s = s[2:]
+    if not s.lower().startswith("skills/"):
+        return None
+    rest = s[len("skills/"):]
+    cand = Path(AGENT_HOME) / "skills" / rest
+    if cand.is_file():
+        return cand.resolve()
+    stem = Path(rest).name
+    if stem.endswith(".md"):
+        alias = skill_manager.SKILL_ALIASES.get(stem[:-3])
+        if alias:
+            cand = Path(AGENT_HOME) / "skills" / (alias + ".md")
+            if cand.is_file():
+                return cand.resolve()
+    return None
+
+
 def _exec_read_file(args):
     path = _resolve_path(args["path"])
     if not path.exists():
-        return f"Error: File not found: {path}"
+        alt = _skill_fallback(args.get("path"))
+        if alt is None:
+            return f"Error: File not found: {path}"
+        path = alt
     if not path.is_file():
         return f"Error: Not a file: {path}"
 
@@ -1015,24 +1051,204 @@ def _reject_trim_leak(*chunks):
     return None
 
 
+TURN_WRITES = {}     # 本回合 write_file 写过的文件（规范化路径 → 次数）；loop 每回合开始时清空
+BACKUP_KEEP = 5      # 每个文件保留的覆盖前备份份数
+
+
+def begin_turn():
+    """新回合开始（loop.agent_loop 调用）：清空本回合写入记录。"""
+    TURN_WRITES.clear()
+
+
+def _path_key(path):
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _count_lines(text):
+    return text.count("\n") + (1 if text and not text.endswith("\n") else 0)
+
+
+def _first_line(text):
+    for ln in (text or "").splitlines():
+        if ln.strip():
+            return ln.strip()
+    return ""
+
+
+def _backup_before_overwrite(path):
+    """覆盖前把旧文件拷进 task_temp/backups/，每个文件留最近 BACKUP_KEEP 份。返回备份路径或 None。"""
+    try:
+        d = taskdir.sub_dir(WORK_DIR, SESSION_ID or "default", "backups")
+        try:
+            rel = os.path.relpath(str(path), os.path.abspath(WORK_DIR))
+        except ValueError:
+            rel = path.name
+        if rel.startswith(".."):
+            rel = path.name
+        stem = re.sub(r"[\\/:]+", "__", rel)
+        dest = os.path.join(d, "{}.{}.bak".format(stem, time.strftime("%H%M%S")))
+        n = 1
+        while os.path.exists(dest):
+            n += 1
+            dest = os.path.join(d, "{}.{}-{}.bak".format(stem, time.strftime("%H%M%S"), n))
+        shutil.copyfile(str(path), dest)
+        olds = sorted((f for f in os.listdir(d) if f.startswith(stem + ".") and f.endswith(".bak")),
+                      key=lambda f: os.path.getmtime(os.path.join(d, f)))
+        for f in olds[:-BACKUP_KEEP]:
+            try:
+                os.remove(os.path.join(d, f))
+            except OSError:
+                pass
+        return dest
+    except OSError:
+        return None
+
+
 def _exec_write_file(args):
     path = _resolve_path(args["path"])
     content = args.get("content", "")
+    if not isinstance(content, str):
+        content = str(content)
     leaked = _reject_trim_leak(content)
     if leaked:
         return leaked
 
     # 出界/敏感判定已在 execute() 网关完成；此处只执行写入。
     path.parent.mkdir(parents=True, exist_ok=True)
+    key = _path_key(path)
+    raw_mode = args.get("mode")
+    mode = str(raw_mode or "overwrite").lower()
+    lines = _count_lines(content)
 
-    lines = content.count("\n") + (1 if content and not content.endswith("\n") else 0)
-    if str(args.get("mode") or "overwrite").lower() == "append":
+    if mode == "append":
         with open(path, "a", encoding="utf-8", newline="") as f:
             f.write(content)
+        TURN_WRITES[key] = TURN_WRITES.get(key, 0) + 1
         total = path.stat().st_size
-        return f"OK: Appended {path} (+{lines} lines, +{len(content)} chars; file now {total} bytes)"
+        msg = f"OK: Appended {path} (+{lines} lines, +{len(content)} chars; file now {total} bytes)"
+        return msg + _syntax_note(path, partial=True)
+
+    old = None
+    if path.is_file():
+        try:
+            old, _enc = _read_text(path)
+        except (OSError, UnicodeDecodeError):
+            old = None
+
+    if old is not None and key in TURN_WRITES and raw_mode is None:
+        # 本回合刚写过的文件又被整个替换，开头还对不上：多半是想追加却忘了 mode=append
+        if _first_line(old) and _first_line(content) != _first_line(old):
+            return (
+                "Error: 没有写入。{} 是你本回合刚写过的文件（现有 {} 行），这次的内容开头和它对不上，"
+                "像是想接着写却忘了 mode=\"append\"。接着写请传 mode=\"append\"；"
+                "确实要整个替换，请带上 mode=\"overwrite\" 再调一次。"
+            ).format(path, _count_lines(old))
+
+    backup = None
+    if old is not None and not tool_guard.is_under_temp(str(path), WORK_DIR):
+        backup = _backup_before_overwrite(path)
     path.write_text(content, encoding="utf-8")
-    return f"OK: Wrote {path} ({lines} lines, {len(content)} bytes)"
+    TURN_WRITES[key] = TURN_WRITES.get(key, 0) + 1
+
+    if old is None:
+        msg = f"OK: Wrote {path} ({lines} lines, {len(content)} bytes)"
+    else:
+        old_lines = _count_lines(old)
+        msg = f"OK: Overwrote {path}：原 {old_lines} 行 → 现 {lines} 行（{len(content)} bytes）"
+        if backup:
+            msg += f"。覆盖前的版本已备份：{backup}"
+        if old_lines >= 20 and lines < old_lines * 0.5:
+            msg += ("\n注意：新内容比原文件少了一半以上。如果原本想追加，用备份恢复后改用 mode=\"append\"。")
+    return msg + _syntax_note(path)
+
+
+# ---------------------------------------------------------------------------
+# 写入后的语法检查（.py / .json / .js）
+# ---------------------------------------------------------------------------
+_JS_EXTS = (".js", ".mjs", ".cjs")
+_SYNTAX_MAX_BYTES = 2_000_000
+_NODE_EXE = None
+
+
+def _node_exe():
+    global _NODE_EXE
+    if _NODE_EXE is None:
+        _NODE_EXE = shutil.which("node") or ""
+    return _NODE_EXE
+
+
+def _check_js(path, text):
+    """node --check。浏览器 ES module（含 import/export）按 .mjs 检查。没有 node 返回 None。"""
+    node = _node_exe()
+    if not node:
+        return None
+    target = str(path)
+    tmp = None
+    if path.suffix.lower() == ".js" and re.search(r"(?m)^\s*(import\s.+from\s|import\s*['\"{]|export\s)", text):
+        fd, tmp = tempfile.mkstemp(suffix=".mjs")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        target = tmp
+    try:
+        p = subprocess.run([node, "--check", target], capture_output=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    finally:
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    if p.returncode == 0:
+        return ""
+    err = _decode_bytes(p.stderr or p.stdout).strip()
+    if tmp:
+        err = err.replace(tmp, str(path))
+    lines = [ln for ln in err.splitlines() if ln.strip()]
+    # node 的格式：path:行号 / 出错行 / ^^^ / SyntaxError: ...
+    loc = lines[0] if lines else ""
+    msg = next((ln for ln in lines if "Error" in ln), lines[-1] if lines else "SyntaxError")
+    return "{} {}".format(loc, msg).strip()[:300]
+
+
+def _syntax_error(path):
+    """返回语法错误描述；通过或不检查返回空串。"""
+    suffix = path.suffix.lower()
+    if suffix not in (".py", ".json") + _JS_EXTS:
+        return ""
+    try:
+        if path.stat().st_size > _SYNTAX_MAX_BYTES:
+            return ""
+        text, _enc = _read_text(path)
+    except (OSError, UnicodeDecodeError):
+        return ""
+    if suffix == ".py":
+        try:
+            compile(text, str(path), "exec", dont_inherit=True)
+        except SyntaxError as e:
+            src = (e.text or "").strip()[:120]
+            return "第 {} 行：{}{}".format(e.lineno, e.msg, "（{}）".format(src) if src else "")
+        except (ValueError, TypeError):
+            return ""
+        return ""
+    if suffix == ".json":
+        if not text.strip():
+            return ""
+        try:
+            json.loads(text)
+        except json.JSONDecodeError as e:
+            return "第 {} 行第 {} 列：{}".format(e.lineno, e.colno, e.msg)
+        return ""
+    return _check_js(path, text) or ""
+
+
+def _syntax_note(path, partial=False):
+    err = _syntax_error(path)
+    if not err:
+        return ""
+    if partial:
+        return "\n语法检查未通过（如果后面还要接着追加，可以先不管）：" + err
+    return "\n⚠ 语法检查未通过：" + err + "。先把它修好再往下做（文件可能被截断，或拼接/替换出了错）。"
 
 
 # ---------------------------------------------------------------------------
@@ -1103,7 +1319,7 @@ def _exec_edit_file(args):
     head = f"OK: Replaced {total} occurrence(s) in {path}"
     if len(specs) > 1:
         head += f" ({len(specs)} edits)"
-    return head + "\n" + _short_diff(content, work, path)
+    return head + "\n" + _short_diff(content, work, path) + _syntax_note(path)
 
 
 # ---------------------------------------------------------------------------
@@ -1134,6 +1350,7 @@ def _shell_env():
     env["PYTHONPATH"] = vendor + os.pathsep + old if old else vendor
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUNBUFFERED"] = "1"
+    env["AGENT_HOME"] = AGENT_HOME
     try:
         env["TASK_TEMP"] = task_temp()
     except OSError:
@@ -1200,6 +1417,28 @@ def _max_column_error(src):
         " 已拒绝启动含 range(...max_column) 或无界 iter_rows() 的脚本。"
         " 允许 range(1, min(ws.max_column, 32)+1) 这种带数字上界（≤80）的写法。"
     )
+
+
+def _is_powershell():
+    shell = _detect_shell()[0].lower()
+    return "powershell" in shell or shell == "pwsh"
+
+
+# Windows PowerShell 5.1 默认按 GBK 读无 BOM 的 UTF-8、管道里也按 GBK 解码 python 的输出，
+# Get-Content | Set-Content 一圈就把中文文件写成乱码。每条命令前统一切到 UTF-8。
+_PS_UTF8_PREFIX = (
+    "$PSDefaultParameterValues['*:Encoding']='utf8';"
+    "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+    "$OutputEncoding=[System.Text.Encoding]::UTF8;"
+)
+_HEREDOC = re.compile(r"(?m)<<-?\s*['\"]?[A-Za-z_]\w*['\"]?\s*$")
+
+
+def _powershell_heredoc_error(command):
+    if not _is_powershell() or not _HEREDOC.search(command or ""):
+        return None
+    return ("Error: PowerShell 没有 heredoc（<<EOF）。多行 Python 用 python 工具（code=...），"
+            "多行文本用 write_file。")
 
 
 def _powershell_ampersand_error(command):
@@ -1433,7 +1672,7 @@ def _exec_shell(args, confirm_fn=None):
     command = str(args.get("command", "")).strip()
     if not command:
         return "Error: Empty command"
-    amp = _powershell_ampersand_error(command)
+    amp = _powershell_ampersand_error(command) or _powershell_heredoc_error(command)
     if amp:
         return amp
     blocked = _reject_max_column_script(command)
@@ -1444,7 +1683,8 @@ def _exec_shell(args, confirm_fn=None):
     self_kill = _self_kill_error(command)
     if self_kill:
         return self_kill
-    job = _spawn_process(_detect_shell() + [command], command)
+    run = _PS_UTF8_PREFIX + command if _is_powershell() else command
+    job = _spawn_process(_detect_shell() + [run], command)
     _wait_job(job, wait)
     return _after_foreground(job, command)
 
@@ -1557,10 +1797,15 @@ def _format_preview_payload(payload):
     net = payload.get("network") or []
     if net:
         lines.append("failed_requests: {}".format(json.dumps(net[:15], ensure_ascii=False)))
+    dialogs = payload.get("dialogs") or []
+    if dialogs:
+        lines.append("dialogs（已自动点确定）: {}".format(json.dumps(dialogs, ensure_ascii=False)))
     steps = payload.get("steps") or []
     for st in steps:
         mark = "ok" if st.get("ok") else "FAILED"
         detail = "" if st.get("ok") else " — " + str(st.get("error") or "")[:200]
+        if st.get("ok") and "value" in st:
+            detail = " → " + str(st.get("value"))[:800]
         lines.append("step {}: {} {}{}".format(st.get("i"), json.dumps(st.get("action"), ensure_ascii=False), mark, detail))
     for name in ("desktop", "mobile"):
         lines.append("{}: {}".format(name, shots.get(name) or ""))
@@ -1579,7 +1824,7 @@ def _format_preview_payload(payload):
             except (FileNotFoundError, ValueError, OSError):
                 continue
             PENDING_IMAGES.append(data_url)
-        lines.append("截图已附在下一轮。直接根据画面改页面。不要自己写 Playwright。")
+        lines.append("截图已附在下一轮。直接根据画面改页面。不要自己写 Playwright / CDP 脚本。")
     else:
         lines.append("当前模型不支持图像分析，按上面的可见文字、错误与失败请求判断。")
     return "\n".join(lines)
@@ -1947,18 +2192,30 @@ def _glob_match(rel, name, pattern):
     return False
 
 
-def _iter_work_files(root):
+def _iter_work_files(root, skip_temp=False):
+    """遍历工作目录内的文件，yield (Path, 相对工作目录的路径, 文件名)。root 是单个文件时只 yield 它。"""
     root = Path(root)
     wd = Path(os.path.abspath(WORK_DIR)).resolve()
+
+    def _rel(p):
+        try:
+            return str(p.resolve().relative_to(wd)).replace("\\", "/")
+        except ValueError:
+            return None
+
+    if root.is_file():
+        rel = _rel(root)
+        if rel is not None:
+            yield root, rel, root.name
+        return
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
+        dirnames[:] = [d for d in dirnames
+                       if d not in _SKIP_DIRS and not (skip_temp and d == "temp" and Path(dirpath).resolve() == wd)]
         for fn in filenames:
             p = Path(dirpath) / fn
-            try:
-                rel = str(p.resolve().relative_to(wd)).replace("\\", "/")
-            except ValueError:
-                continue
-            yield p, rel, fn
+            rel = _rel(p)
+            if rel is not None:
+                yield p, rel, fn
 
 
 def _exec_glob(args):
@@ -1974,9 +2231,23 @@ def _exec_glob(args):
     for _p, rel, name in _iter_work_files(base):
         if _glob_match(rel, name, pattern):
             hits.append(rel)
-        if len(hits) >= GLOB_MAX:
-            break
-    return "\n".join(hits) if hits else "(no matches)"
+            if len(hits) >= GLOB_MAX:
+                break
+    if not hits:
+        return "(no matches)"
+    out = "\n".join(hits)
+    if len(hits) >= GLOB_MAX:
+        out += f"\n... (truncated at {GLOB_MAX})"
+    return out
+
+
+# grep 默认搜所有文本文件；这些扩展名一看就是二进制，直接跳过
+_BINARY_EXTS = frozenset({
+    ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".svgz", ".pdf", ".zip", ".7z", ".rar",
+    ".gz", ".tar", ".xlsx", ".xlsm", ".xls", ".docx", ".doc", ".pptx", ".ppt", ".db", ".sqlite",
+    ".sqlite3", ".exe", ".dll", ".pyd", ".so", ".pyc", ".whl", ".woff", ".woff2", ".ttf", ".otf",
+    ".eot", ".mp3", ".mp4", ".wav", ".avi", ".mov", ".bin", ".dat", ".bak",
+})
 
 
 def _exec_grep(args):
@@ -1988,20 +2259,32 @@ def _exec_grep(args):
         rx = re.compile(raw)
     except re.error:
         rx = re.compile(re.escape(raw))
-    gpat = args.get("glob") or "*.{py,md,txt,json,csv}"
+    gpat = args.get("glob")
     base = _resolve_path(args.get("path") or WORK_DIR)
     if not _within_workdir(base):
         return "Error: path outside working directory"
+    if not base.exists():
+        return f"Error: Not found: {base}"
+    single = base.is_file()
+    # 从工作目录根往下搜时跳过 temp/（任务草稿、网页存档、日志），点名 temp 里的路径时照搜
+    skip_temp = Path(base).resolve() == Path(os.path.abspath(WORK_DIR)).resolve()
     lines = []
-    for p, rel, name in _iter_work_files(base):
-        if not _glob_match(rel, name, gpat):
-            continue
+    for p, rel, name in _iter_work_files(base, skip_temp=skip_temp):
+        if not single:
+            if gpat:
+                if not _glob_match(rel, name, gpat):
+                    continue
+            elif p.suffix.lower() in _BINARY_EXTS:
+                continue
         try:
             if p.stat().st_size > 2_000_000:
                 continue
-            text = p.read_text(encoding="utf-8", errors="replace")
-        except Exception:
+            data = p.read_bytes()
+        except OSError:
             continue
+        if b"\0" in data[:4096]:
+            continue
+        text = _decode_bytes(data)
         nfile = 0
         for i, line in enumerate(text.splitlines(), 1):
             if rx.search(line):
