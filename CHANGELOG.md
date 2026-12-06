@@ -1,5 +1,17 @@
 # Changelog
 
+## 4.0.3 — 2026-12-06
+
+开发机装上 Python 3.14（和 vendor、内网一致）后，补测了以前在 3.11 上测不到的路径。
+
+- read_file 读 pptx：以前每页只给标题，正文和表格全丢；现在给出标题、正文和表格前几行，最多 30 页
+- vendor 移除 playwright、greenlet、pyee（约 108MB，vendor 从约 250MB 降到约 160MB）。preview_page 和 web_fetch render=true 早已改用标准库驱动 Edge，不再需要它们
+- 在 3.14 下验证通过：读 docx / pptx、python 工具里的 pandas、建站模板的 FastAPI 后端加前端全流程
+- 「列循环须有上界」只在脚本引用的 xlsx 里真有列数虚高（max_column > 300，多是整行刷了格式）的 sheet 时才拦，并报出是哪张表、多少列；列数正常的表照常运行。以前不看表一律拦截，Qwen4 35B 三个任务里有两个被误拦
+- write_file 写 .ps1 时带 UTF-8 BOM（追加不重复加）：Windows PowerShell 5.1 把无 BOM 的脚本按 GBK 读，中文全乱
+- install.ps1 生成的 agent_tide（.cmd 和 PowerShell 函数）先读注册表里的用户变量 AGENT_IN_PYTHON / AGENT_IN_HOME，读不到再用窗口里继承的值：重跑 install.ps1 换了 Python 后，已经开着的终端不用重开也生效。已安装过的机器打完补丁后重跑一次 install.ps1
+- update.py：补丁删文件后，顺手删掉因此变空的目录（只剩 __pycache__ 也算空）。注意打 4.0.3 时运行的还是旧版 update.py，vendor 里 playwright 等目录会留下空壳，不影响使用，下一次打补丁起会清理
+
 ## 4.0.2 — 2026-12-05
 
 只改工具和技能，不加系统提示规则。来自 4.0.1 上 Qwen 27B 再跑一遍「设备分层管理系统」时卡住的三处：页面验收时 actions 一直传不过去、服务端口乱、ECharts 报错调了 140 多轮。

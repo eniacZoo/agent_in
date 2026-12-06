@@ -1,16 +1,15 @@
 # vendor/
 
-脚本 skill 运行时会把本目录加进 `PYTHONPATH`。核心 5 个工具不从这里 import。
+shell、python 工具和脚本 skill 运行时会把本目录加进 `PYTHONPATH`。agent 核心只用标准库，读 xlsx / docx / pptx / pdf 时才从这里 import。
 
-当前 vendor 原生扩展是 CPython **3.14** win_amd64（2026-10-10 起，同版本轮子替换了原来的 cp311）。请用 Python 3.14 启动 `agent.py`。换别的版本要重装 numpy / pandas / lxml / greenlet / Pillow / pydantic-core。
+当前 vendor 原生扩展是 CPython **3.14** win_amd64（2026-10-10 起，同版本轮子替换了原来的 cp311）。请用 Python 3.14 启动 `agent.py`。换别的版本要重装 numpy / pandas / lxml / Pillow / pydantic-core（这五个含原生扩展）。启动时 `envcheck.py` 会检查版本是否匹配。
 
 ## 已打入（实测 2026-09-09）
 
-源码约 0.7MB + vendor **~220MB**。办公套件齐：xlsx / docx / pptx / pdf + pandas + Playwright 驱动。数据管理脚手架另带 FastAPI 与免构建前端。
+源码约 0.8MB + vendor **~160MB**。办公套件齐：xlsx / docx / pptx / pdf + pandas。数据管理脚手架另带 FastAPI 与免构建前端。
 
 | 包 | 版本 | 约体积 |
 |----|------|--------|
-| playwright | 1.62.0 | 104MB（含驱动，**不含**浏览器） |
 | pandas + numpy | 3.0.5 / 2.4.6 | 73MB |
 | Pillow | 12.3.0 | 14MB（pptx 依赖） |
 | python-docx + lxml | 1.2.0 / 6.1.3 | ~10MB |
@@ -31,6 +30,6 @@
 
 ## 未打
 
-Playwright 浏览器本体。验收自己做的页面时用工具 `preview_page`（系统 Edge，1440 与 390）。不要默认执行 `playwright install chromium`，也不要自己写 Playwright。
+Playwright（4.0.3 起移除，连同 greenlet、pyee，约 108MB）。`preview_page` 和 `web_fetch render=true` 用标准库直接驱动系统 Edge 的 DevTools 协议，不需要它。不要安装浏览器，也不要自己写 Playwright / CDP 脚本。
 
 本机已有的 WPS / Word / `soffice` / Edge 用 `shell` 调即可。

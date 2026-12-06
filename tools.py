@@ -1000,19 +1000,27 @@ def _summarize_pptx(path):
         if isinstance(e, (ImportError, OSError)):
             msg += _vendor_abi_hint()
         return msg
-    lines = [f"pptx: {path.name}", f"slides: {len(prs.slides)}"]
+    total = len(prs.slides)
+    lines = [f"pptx: {path.name}", f"slides: {total}"]
     for i, slide in enumerate(prs.slides, 1):
         bits = []
         for shape in slide.shapes:
             if getattr(shape, "has_text_frame", False):
-                t = shape.text_frame.text.strip()
+                t = " ".join(shape.text_frame.text.split())
                 if t:
-                    bits.append(t.replace("\n", " ")[:120])
-            if len(bits) >= 3:
-                break
+                    bits.append(t[:160])
+            elif getattr(shape, "has_table", False):
+                rows = []
+                for r in list(shape.table.rows)[:4]:
+                    rows.append(" | ".join(" ".join(c.text.split())[:20] for c in r.cells))
+                bits.append("[表] " + " / ".join(rows))
         title = bits[0] if bits else "(empty)"
         lines.append(f"  {i}. {title}")
-        if i >= 15:
+        body = "；".join(bits[1:])
+        if body:
+            lines.append("     " + body[:360])     # 正文、表格（以前只给标题，正文全丢）
+        if i >= 30:
+            lines.append(f"  …还有 {total - 30} 页")
             break
     return "\n".join(lines)[:OFFICE_SUMMARY_MAX]
 
@@ -1141,8 +1149,13 @@ def _count_lines(text):
     return text.count("\n") + (1 if text and not text.endswith("\n") else 0)
 
 
+def _text_encoding(path):
+    """.ps1 写成带 BOM 的 UTF-8：Windows PowerShell 5.1 把无 BOM 的文件按 GBK 读，中文全乱。"""
+    return "utf-8-sig" if path.suffix.lower() == ".ps1" else "utf-8"
+
+
 def _first_line(text):
-    for ln in (text or "").splitlines():
+    for ln in (text or "").lstrip("\ufeff").splitlines():
         if ln.strip():
             return ln.strip()
     return ""
@@ -1194,7 +1207,8 @@ def _exec_write_file(args):
     lines = _count_lines(content)
 
     if mode == "append":
-        with open(path, "a", encoding="utf-8", newline="") as f:
+        fresh = not path.is_file() or path.stat().st_size == 0
+        with open(path, "a", encoding=_text_encoding(path) if fresh else "utf-8", newline="") as f:
             f.write(content)
         TURN_WRITES[key] = TURN_WRITES.get(key, 0) + 1
         total = path.stat().st_size
@@ -1220,7 +1234,7 @@ def _exec_write_file(args):
     backup = None
     if old is not None and not tool_guard.is_under_temp(str(path), WORK_DIR):
         backup = _backup_before_overwrite(path)
-    path.write_text(content, encoding="utf-8")
+    path.write_text(content.lstrip("\ufeff"), encoding=_text_encoding(path))
     TURN_WRITES[key] = TURN_WRITES.get(key, 0) + 1
 
     if old is None:
@@ -1478,17 +1492,60 @@ def _reject_max_column_script(command):
     return _max_column_error(src)
 
 
+XLSX_INFLATED_COLS = 300   # max_column 超过这个数，多半是整行刷了格式的空列
+_XLSX_LITERAL = re.compile(r"[\"']([^\"'\n]+?\.xls[xm])[\"']", re.I)
+
+
+def _inflated_sheets(src):
+    """脚本里引用到的 xlsx 中，max_column 虚高的 sheet：[(文件名, sheet, max_column)]。
+    读的是 xlsx 自带的尺寸信息（只读模式，不扫单元格），打不开或找不到文件就当没有。"""
+    found = []
+    paths = []
+    for raw in _XLSX_LITERAL.findall(src or ""):
+        p = Path(raw) if os.path.isabs(raw) else Path(WORK_DIR) / raw
+        if p.is_file() and p not in paths:
+            paths.append(p)
+    if not paths:
+        return found
+    try:
+        _ensure_vendor()
+        import openpyxl
+    except Exception:
+        return found
+    for p in paths[:5]:
+        try:
+            wb = openpyxl.load_workbook(str(p), read_only=True)
+        except Exception:
+            continue
+        try:
+            for ws in wb.worksheets:
+                n = ws.max_column or 0
+                if n > XLSX_INFLATED_COLS:
+                    found.append((p.name, ws.title, n))
+        finally:
+            try:
+                wb.close()
+            except Exception:
+                pass
+    return found
+
+
 def _max_column_error(src):
-    """源码里有无上界的 max_column 循环 / 无界 iter_rows() 则返回错误文案，否则 None。"""
+    """无上界的 max_column 循环 / 无界 iter_rows()，且脚本引用的 xlsx 里真有列数虚高的 sheet 时，
+    返回错误文案；否则 None。4.0.3 前不看表一律拦截，列数正常的表也被拦，模型要白改一轮。"""
     bad = any(not _max_column_range_capped(expr) for expr in _range_exprs_with_max_column(src))
     if _ITER_ROWS_BARE.search(src) and "max_col" not in src:
         bad = True
     if not bad:
         return None
+    inflated = _inflated_sheets(src)
+    if not inflated:
+        return None
+    where = "；".join("《{}》{} max_column={}".format(f, s, n) for f, s, n in inflated[:4])
     return (
-        "Error: 列循环须有上界（≤80 或最后有内容的列），xlsx 结构用 read_file。"
-        " 已拒绝启动含 range(...max_column) 或无界 iter_rows() 的脚本。"
-        " 允许 range(1, min(ws.max_column, 32)+1) 这种带数字上界（≤80）的写法。"
+        "Error: 没有启动。{}，多半是整行刷了格式的空列，按 max_column 循环会扫上万列。"
+        "列循环请加上界，例如 range(1, min(ws.max_column, 40)+1)，或 iter_rows(max_col=40)；"
+        "真实列数用 read_file 看 xlsx 结构摘要里的 used_cols。".format(where)
     )
 
 

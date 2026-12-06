@@ -314,6 +314,7 @@ def apply_patch(patch, root, force=False):
             else:
                 _write_atomic(dst, patch.data(e["path"]))
         _verify_applied(patch, root)
+        _prune_empty_dirs(root, [e["path"] for e in patch.files if e["action"] == "delete"])
     except Exception as ex:
         try:
             restore(record, root)
@@ -325,6 +326,28 @@ def apply_patch(patch, root, force=False):
     hist.append(record)
     save_history(root, hist)
     return record
+
+
+def _prune_empty_dirs(root, deleted):
+    """删除文件后留下的空目录（以及里面只剩的 __pycache__）一并删掉，只往上清到程序目录为止。"""
+    top = os.path.abspath(root)
+    dirs = sorted({os.path.dirname(_abs(root, p)) for p in deleted}, key=len, reverse=True)
+    for d in dirs:
+        while os.path.abspath(d).startswith(top + os.sep):
+            try:
+                names = os.listdir(d)
+            except OSError:
+                break
+            if names == ["__pycache__"]:
+                shutil.rmtree(os.path.join(d, "__pycache__"), ignore_errors=True)
+                names = []
+            if names:
+                break
+            try:
+                os.rmdir(d)
+            except OSError:
+                break
+            d = os.path.dirname(d)
 
 
 def rollback(root):

@@ -11,7 +11,7 @@ version.py — 版本号唯一来源（叶子模块，零依赖）
 update.py 用正则读取这里的 VERSION，不要改成别的写法。
 """
 
-VERSION = "4.0.2"
+VERSION = "4.0.3"
 CODENAME = "潮汐"
 CODENAME_EN = "Tide"
 
