@@ -24,7 +24,7 @@ import os
 import shutil
 import time
 
-KEEP_NAMES = ("todo.json", "plan.md", "task_notes.md", ".active")
+KEEP_NAMES = ("todo.json", "plan.md", "approved_plan.md", "task_notes.md", ".active")
 ASSET_DIRS = ("run",)  # 会话资产：clean_task 默认不删
 TURN_END_DROP = ("jobs",)  # 回合结束只清这些
 SUBDIRS = ("jobs", "out", "run")

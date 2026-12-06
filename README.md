@@ -1,6 +1,6 @@
 # agent_in
 
-离线优先的命令行 Agent。当前版本 **4.0.3「潮汐」**。
+离线优先的命令行 Agent。当前版本 **4.1.0「潮汐」**。
 
 agent_in 在你指定的工作目录里接任务，通过 OpenAI 兼容接口调用大模型，由模型自己读写文件、执行命令、用 Python 处理表格和文档、上网查资料、打开自己做的网页点一遍验收，一直做到任务完成，或者停下来请你拍板。
 
@@ -148,6 +148,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 | `/provider 名称` | 切换配置里的接口 |
 | `/think fold\|stream\|off` | 思考显示：折叠 / 流式全文 / 不显示 |
 | `/dir [路径\|-]` | 查看 / 切换工作目录；支持相对路径、`~`、`%VAR%`，`/dir -` 切回上一个 |
+| `/plan [任务]` | 规划模式：只读摸底 → 追问 → 出方案，你批准后自动执行；`/plan off` 退出，`/plan show` 看已批准的方案 |
+| `/mcp [on\|off 名称]` | 列出 MCP 服务器；连接或断开某个服务器（连上后它的工具才会给模型） |
 | `/new` | 开新会话 |
 | `/sessions`、`/resume 编号` | 最近会话、恢复会话 |
 | `/continue` | 任务被停下后，从交接摘要接着做 |
@@ -196,6 +198,36 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 - **验收自己的网页**：静态页面直接给文件路径；有后端先起服务再给 `http://127.0.0.1:端口/`。页面用 `fetch()` 读同目录数据时，`file://` 会被浏览器拦截，需要起个本地服务
 
 ---
+
+## 规划模式（/plan）
+
+需求有不少含糊的地方、或者做错了返工代价大时，先输入 `/plan`（也可以 `/plan 任务内容` 直接开始）：
+
+1. **只读摸底**：模型只能读文件、搜索、读 Excel 和网页，写文件和改文件被禁用（任务临时目录里的笔记除外）
+2. **追问**：把会影响结果的疑点问清楚，每次一两个、带推荐选项，例如数据口径和异常值、角色权限、风格参考、验收标准
+3. **出方案**：目标、关键决定（含你的回答）、步骤（每步怎么验证）、交付物与验收标准，交给你选：批准 / 提修改意见 / 先不做
+4. **批准后自动执行**：同一回合接着做；方案固定在系统提示里，压缩上下文也不会丢，结束前逐条核对验收标准
+
+提示符前显示 `[规划]` 表示正在规划模式。方案存在任务临时目录的 `approved_plan.md`，`/plan show` 可以再看。
+
+## MCP（接外部工具）
+
+agent_in 可以作为 MCP 客户端，把外部 MCP 服务器提供的工具接进来（例如公司邮箱、内部系统）。只用标准库，支持两种连接方式：
+
+```json
+"mcp": {"servers": {
+  "mail": {"command": "python", "args": ["${AGENT_HOME}/mcp_servers/mail_mock.py"],
+           "enabled": false, "auto_approve": ["list_*", "read_*", "search_*"]},
+  "corp": {"url": "http://内网地址/mcp", "headers": {"Authorization": "Bearer 令牌"}, "timeout": 60}
+}}
+```
+
+- **本地进程**用 `command` + `args`（`python` 会换成运行 agent 的那个解释器，`${AGENT_HOME}` 是程序目录）；**HTTP** 用 `url` + `headers`
+- `enabled: true` 的服务器启动时自动连接，其余用 `/mcp on 名称`。只有连上的服务器，工具才会发给模型（工具名 `mcp__服务器__工具`）
+- **只读才直接执行**：服务器标了只读（readOnlyHint）或名字匹配 `auto_approve` 的工具直接执行；其余（发邮件、改数据）每次都要你确认，不分 SAFE_MODE，单次任务里一律拒绝；规划模式只给只读工具
+- 可选 `tools: ["list_*", ...]` 只接其中一部分工具，避免工具太多
+
+**模拟邮箱**：`mcp_servers/mail_mock.py` 是一个模拟的邮箱 MCP 服务器（几封银行办公场景的示例邮件，可列出、读、搜、起草、发送），拿到真实接口前用它调通流程；示例配置里已有 `mail` 条目，`/mcp on mail` 即可。也能用 `--http 端口` 以 HTTP 方式运行，模拟内网服务地址。邮件类任务的做法见 `skills/邮件.md`。
 
 ## 上下文与长任务
 
@@ -337,10 +369,12 @@ agent_in/
 ├── loop.py             Agent 循环：请求模型 → 执行工具 → 回填结果
 ├── context.py          上下文：估算、思考回传、压缩
 ├── llm.py              OpenAI 兼容客户端：流式、工具调用、思考、错误分类
-├── tools.py            14 个工具
+├── tools.py            14 个工具，规划模式另有 propose_plan
 ├── web.py              读网页、搜索、Edge 渲染
 ├── web_preview.py      preview_page 用的固定验收脚本（标准库驱动 Edge 的 DevTools 协议）
 ├── envcheck.py         启动自检：vendor 与 Python 版本、Edge、node
+├── mcp_client.py       MCP 客户端（stdio / HTTP），把外部工具接成 agent 工具
+├── mcp_servers/        模拟邮箱 MCP 服务器（mail_mock.py）
 ├── ui.py               终端界面
 ├── commands.py         斜杠命令
 ├── update.py           增量更新

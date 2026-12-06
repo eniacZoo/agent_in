@@ -68,7 +68,7 @@ DEFAULT_SYSTEM_PROMPT = """你是一个极简 CLI Agent，运行在用户的本�
 4. 当前 shell 是 {shell}。PowerShell 下多条命令用 `;` 分隔，不要用 `&&` 或 `&`，不要用 `cd /d`，用 `Set-Location`。Windows 列目录用 Get-ChildItem。不要用 shell 做删除，除非用户明确要求。草稿、探查脚本、笔记只放本任务临时目录 task_temp（见下方）。用户要的 html/xlsx/docx/pptx/pdf 写到指定路径（可在工作目录外，会先确认），写完就停。长任务的进展写进 task_temp 里的 task_notes.md
 5. 用户提到图片时先 view_image
 6. 完成后用 1-2 句话总结
-7. 办公文件先 read_file 对应流程（不要一次读完全部；skill 文件在程序目录的 skills 文件夹，read_file 写 skills/xxx.md 也能直接读到，文里的 skills/templates、vendor/ 都指程序目录）：skills/xlsx.md、skills/docx.md、skills/pptx.md、skills/pdf.md；查资料、读网页 skills/网页.md。周报见 skills/周报转docx.md（先读 docx.md）；翻译见 skills/翻译.md（PDF 先读 pdf.md）。表格拆分入库见 skills/数据拆分入库.md；可编辑的数据展示系统见 skills/数据管理系统.md；页面验收见 skills/网页验收.md。包在 vendor/，shell 和 python 工具已带 PYTHONPATH。禁止 pip/npm/conda install。不要虚构 skill 工具。探结构只把摘要写入 task_notes.md，写一份脚本再跑，报错就 edit_file 改脚本再用 python 的 script= 重跑，不要把整表整文打进对话
+7. 办公文件先 read_file 对应流程（不要一次读完全部；skill 文件在程序目录的 skills 文件夹，read_file 写 skills/xxx.md 也能直接读到，文里的 skills/templates、vendor/ 都指程序目录）：skills/xlsx.md、skills/docx.md、skills/pptx.md、skills/pdf.md；查资料、读网页 skills/网页.md。周报见 skills/周报转docx.md（先读 docx.md）；翻译见 skills/翻译.md（PDF 先读 pdf.md）。表格拆分入库见 skills/数据拆分入库.md；可编辑的数据展示系统见 skills/数据管理系统.md；页面验收见 skills/网页验收.md；邮件（接了邮箱 MCP 时）见 skills/邮件.md。包在 vendor/，shell 和 python 工具已带 PYTHONPATH。禁止 pip/npm/conda install。不要虚构 skill 工具。探结构只把摘要写入 task_notes.md，写一份脚本再跑，报错就 edit_file 改脚本再用 python 的 script= 重跑，不要把整表整文打进对话
 8. 声称做完之前必须有工具输出当证据（跑过、对过数量、用 preview_page 打开过页面）。不要自己写 Playwright / CDP / 截图脚本，用 preview_page。没有证据就不要说完成
 9. 排障先用工具验证假设，确认原因后再改代码
 10. 校验失败时修解析或修数据，禁止把校验改成恒为真来换一份通过的报告
@@ -87,6 +87,30 @@ xlsx 用 read_file 看结构，不要按 max_column 扫全表。
 """
 
 ABORT_NOTE = "（上一轮被用户中止，未完成。已完成的操作见系统提示中的台账。）"
+
+PLAN_MODE_GUIDE = """
+
+## 当前是规划模式（用户输入了 /plan）
+先把需求问清楚、方案定下来，用户批准后才动手。
+1. 只读摸底：read_file、glob、grep、web_fetch，python 只用来读数据。写文件、改文件已禁用（task_temp 里的笔记除外），不要用 shell 改东西。
+2. 追问：会影响结果的疑点要问清楚，每次 ask_user 只问 1-2 个，推荐项放第一个。优先问：数据口径和异常值（read_file 标出的高频值、空值、格式不一）、角色权限与流程、界面或文档风格参考、交付物和验收标准。能从文件里查到的不要问，没有疑点就不问。
+3. 出方案：用 propose_plan 提交——目标；关键决定（写进用户的回答、参数、口径）；步骤（编号，每步写怎么验证）；交付物与验收标准。用户提意见就改了再提交。
+4. 用户批准后自动切回执行模式，按方案做，结束前逐条核对验收标准。"""
+
+APPROVED_PLAN_MAX = 6000
+
+
+def plan_section(work_dir, session_id):
+    """系统提示里和规划相关的一节：规划模式给做法；执行模式下有已批准的方案就固定在这里（压缩也不丢）。"""
+    if tools.PLAN_MODE:
+        return PLAN_MODE_GUIDE
+    plan = tools.read_approved_plan(work_dir, session_id or "default")
+    if not plan:
+        return ""
+    if len(plan) > APPROVED_PLAN_MAX:
+        plan = plan[:APPROVED_PLAN_MAX] + "\n…（方案过长已截断，全文见 task_temp 里的 approved_plan.md）"
+    return ("\n\n## 用户已批准的方案（按它逐步执行；要改方案先问用户；结束前逐条核对「交付物与验收标准」）\n"
+            + plan)
 
 
 # ---------------------------------------------------------------------------
@@ -574,6 +598,8 @@ def agent_loop(messages, work_dir, session_id="", verbose=True, initial_images=N
     if memory_content.strip() and memory_content.strip() != "# Agent Memory":
         system_prompt += "\n\n## 长期记忆（跨会话）\n" + memory_content
         logger.info("memory_loaded", {"chars": mem_chars})
+    system_base = system_prompt
+    system_prompt = system_base + plan_section(work_dir, session_id)
 
     transcript = list(messages)
     system_msg = {"role": "system", "content": system_prompt}
@@ -721,10 +747,10 @@ def agent_loop(messages, work_dir, session_id="", verbose=True, initial_images=N
             if verbose and ui.SPINNER_ENABLED:
                 with ui.Spinner(spin_text, delay=0.3):
                     marker, info = context.compact(transcript, llm.chat, keep_heur,
-                                                   window=in_place, tools=tools.TOOLS, force=force)
+                                                   window=in_place, tools=tools.active_tools(), force=force)
             else:
                 marker, info = context.compact(transcript, llm.chat, keep_heur,
-                                               window=in_place, tools=tools.TOOLS, force=force)
+                                               window=in_place, tools=tools.active_tools(), force=force)
             if marker is not None:
                 session.stamp_missing([marker], fallback_parent=transcript[-1].get("id") if transcript else None)
                 transcript.append(marker)
@@ -786,7 +812,7 @@ def agent_loop(messages, work_dir, session_id="", verbose=True, initial_images=N
         disp = ui.StreamDisplay(show_reasoning=SHOW_REASONING, status=status) if verbose else _QuietDisplay()
 
         try:
-            for chunk in llm.chat(window, tools=tools.TOOLS, images=pending_imgs or None,
+            for chunk in llm.chat(window, tools=tools.active_tools(), images=pending_imgs or None,
                                   effort=effort_override):
                 ctype = chunk["type"]
 
@@ -1083,6 +1109,11 @@ def agent_loop(messages, work_dir, session_id="", verbose=True, initial_images=N
                         _writes_this_turn += 1
             elif tool_name == "python" and python_script_counts(result):
                 _writes_this_turn += 1
+            if tool_name == "propose_plan" and not tools.PLAN_MODE:
+                # 批准（或放弃）后退出规划模式：系统提示换成「已批准的方案」，下一轮起写工具放开
+                system_prompt = system_base + plan_section(work_dir, session_id)
+                system_msg["content"] = system_prompt
+                ui.PROMPT_TAG = ""
             if tool_name == "preview_page":
                 _note = preview_intent_note(tool_args, "".join(reasoning_parts) + "\n" + (current_text or ""),
                                             preview_streak)

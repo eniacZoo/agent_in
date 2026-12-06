@@ -132,6 +132,7 @@ def run_single(prompt, work_dir, model=None, image_paths=None, resume=None, sess
                     thinking=config.get("reasoning_effort", "low"))
     for w in envcheck.warnings():
         ui.print_warning(w)
+    _connect_mcp()
     print(f"{ui.prompt_str()}{prompt}")
     ui.turn_start(1, sid)
 
@@ -218,6 +219,16 @@ def _drain_pasted_lines(first):
     return first
 
 
+def _connect_mcp():
+    """启动时连接 agent_config.json 里 enabled=true 的 MCP 服务器。"""
+    try:
+        import mcp_client
+        for ok, msg in mcp_client.connect_enabled():
+            (ui.print_note if ok else ui.print_warning)("MCP " + msg)
+    except Exception as e:
+        ui.print_warning("MCP 启动连接出错：{}".format(e))
+
+
 def run_interactive(work_dir, model=None, resume=None, session_id=None, probe=None):
     """交互模式：斜杠命令交给 commands.handle，其余走 loop.agent_loop。"""
     work_dir = os.path.abspath(work_dir)
@@ -244,6 +255,7 @@ def run_interactive(work_dir, model=None, resume=None, session_id=None, probe=No
                     thinking=config.get("reasoning_effort", "low"))
     for w in envcheck.warnings():
         ui.print_warning(w)
+    _connect_mcp()
 
     sid, messages, total_prompt, total_completion, leaf_id = _load_resume(resume, session_id)
     _sweep_temp(work_dir, sid)
@@ -283,7 +295,9 @@ def run_interactive(work_dir, model=None, resume=None, session_id=None, probe=No
         if commands.handle(prompt, state):
             if state.quit:
                 break
-            continue
+            if not state.forward_prompt:
+                continue
+            prompt, state.forward_prompt = state.forward_prompt, ""   # 如 /plan 后面带的任务
 
         state.turn += 1
         logger.info("turn_start", {"turn": state.turn, "session_id": state.sid})

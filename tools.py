@@ -533,6 +533,117 @@ BASE_TOOLS = [
 ]
 
 
+# ---------------------------------------------------------------------------
+# 规划模式（/plan）：只读摸底 → 追问 → propose_plan，用户批准后切回执行模式
+# ---------------------------------------------------------------------------
+PLAN_MODE = False
+APPROVED_PLAN_NAME = "approved_plan.md"
+PLAN_BLOCKED = frozenset({"write_file", "edit_file"})   # 规划模式里只能写到 task_temp
+
+PROPOSE_PLAN_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "propose_plan",
+        "description": (
+            "Plan mode only. Submit the plan for the user's approval after you have explored (read-only) and asked "
+            "the questions that change the result. Write it in Chinese markdown: 目标; 关键决定 (include the user's "
+            "answers, data rules, parameters); 步骤 (numbered, each with how you will verify it); 交付物与验收标准. "
+            "If the user approves, write/edit tools unlock and you continue executing in the same turn; if the user "
+            "gives feedback, revise and submit again."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "plan": {"type": "string", "description": "The full plan in markdown."},
+            },
+            "required": ["plan"],
+        },
+    },
+}
+
+
+def approved_plan_path(work_dir=None, session_id=None):
+    return os.path.join(taskdir.task_dir(work_dir or WORK_DIR, session_id or SESSION_ID or "default"),
+                        APPROVED_PLAN_NAME)
+
+
+def read_approved_plan(work_dir=None, session_id=None):
+    try:
+        with open(approved_plan_path(work_dir, session_id), encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def active_tools():
+    """这一轮发给模型的工具表：规划模式去掉写文件、加上 propose_plan；接上的 MCP 工具追加在后面。"""
+    if PLAN_MODE:
+        base = [t for t in BASE_TOOLS if t["function"]["name"] not in PLAN_BLOCKED] + [PROPOSE_PLAN_TOOL]
+    else:
+        base = list(BASE_TOOLS)
+    try:
+        import mcp_client
+        base += mcp_client.tool_schemas(plan_mode=PLAN_MODE)
+    except Exception:
+        pass
+    return base
+
+
+def _plan_mode_block(tool_name, args):
+    """规划模式下拦住写操作。返回给模型的说明，或 None。"""
+    if not PLAN_MODE:
+        return None
+    if tool_name in PLAN_BLOCKED:
+        p = _resolve_path(args.get("path", "")) if args.get("path") else None
+        if p is not None and tool_guard.is_under_temp(str(p), WORK_DIR):
+            return None
+        return ("Error: 现在是规划模式（只读）。先摸清情况、把疑点问清楚，再用 propose_plan 提交方案；"
+                "用户批准后才能写文件。草稿和笔记可以写到 task_temp。")
+    if tool_name == "propose_plan":
+        return None
+    return None
+
+
+def _exec_propose_plan(args, input_fn):
+    global PLAN_MODE
+    plan = str(args.get("plan") or "").strip()
+    if not plan:
+        return "Error: plan 不能为空，写清目标、关键决定、步骤（每步怎么验证）、交付物与验收标准"
+    if not PLAN_MODE:
+        return "Error: 现在不在规划模式，直接按任务执行即可"
+    print("\n  ── 方案 ──")
+    for ln in plan.splitlines():
+        print("  " + ln)
+    print("  ──────────")
+    if input_fn is None:
+        return ("Error: 当前是非交互模式，没法当场批准。把方案写进最终回复，等用户下一条消息。")
+    print("    1. 批准，开始执行")
+    print("    2. 提修改意见")
+    print("    3. 先不做，退出规划模式")
+    try:
+        raw = str(input_fn("  请选择（序号）: ") or "").strip()
+    except (EOFError, KeyboardInterrupt):
+        raw = "3"
+    if raw in ("1", "批准", "y", "yes", "ok"):
+        path = approved_plan_path()
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(plan + "\n")
+        PLAN_MODE = False
+        return ("用户已批准方案，已切换到执行模式：写文件、改文件已放开。方案存在 {}，已固定在系统提示里。"
+                "现在按方案逐步执行，每步按方案里写的办法验证；结束前把「交付物与验收标准」逐条核对一遍，"
+                "做不到的如实说明。").format(path)
+    if raw in ("3", "取消", "退出"):
+        PLAN_MODE = False
+        return "用户不做了，已退出规划模式。不要执行方案，简短回复用户即可。"
+    if raw == "2" or not raw:
+        try:
+            raw = str(input_fn("  修改意见: ") or "").strip()
+        except (EOFError, KeyboardInterrupt):
+            raw = ""
+    return ("用户没有批准，修改意见：{}\n按意见改方案（需要时再用 ask_user 问清楚），然后再用 propose_plan 提交。"
+            .format(raw or "（没写具体意见，请把方案说得更具体、更短）"))
+
+
 def _load_tools():
     """构建 TOOLS 列表 = 固定基础工具（技能不注册为 function）。"""
     return list(BASE_TOOLS)
@@ -628,7 +739,7 @@ def execute(tool_name, args, confirm_fn=None, input_fn=None, session_id=None):
         args = {}
     logger.info("tool_call", {"name": tool_name, "args_keys": list(args.keys())})
 
-    blocked = _security_gate(tool_name, args, confirm_fn, input_fn, session_id)
+    blocked = _plan_mode_block(tool_name, args) or _security_gate(tool_name, args, confirm_fn, input_fn, session_id)
     if blocked is not None:
         return blocked
 
@@ -662,6 +773,11 @@ def execute(tool_name, args, confirm_fn=None, input_fn=None, session_id=None):
             result = _exec_glob(args)
         elif tool_name == "grep":
             result = _exec_grep(args)
+        elif tool_name == "propose_plan":
+            result = _exec_propose_plan(args, input_fn)
+        elif tool_name.startswith("mcp__"):
+            import mcp_client
+            result = mcp_client.call_tool(tool_name, args, confirm_fn=confirm_fn, plan_mode=PLAN_MODE)
         elif tool_name.startswith("skill_"):
             skill_name = tool_name[len("skill_"):]
             result = skill_manager.execute_skill(

@@ -31,5 +31,21 @@
     "brave_api_key": "",
     "tavily_api_key": "",
     "searxng_url": ""
+  },
+  "mcp": {
+    "servers": {
+      "mail": {
+        "command": "python",
+        "args": [
+          "${AGENT_HOME}/mcp_servers/mail_mock.py"
+        ],
+        "enabled": false,
+        "auto_approve": [
+          "list_*",
+          "read_*",
+          "search_*"
+        ]
+      }
+    }
   }
 }

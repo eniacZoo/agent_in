@@ -591,9 +591,13 @@ class MarkdownStream:
 # ---------------------------------------------------------------------------
 # 回合与页脚
 # ---------------------------------------------------------------------------
+PROMPT_TAG = ""   # 模式标记（如「规划」），显示在输入提示符前
+
+
 def prompt_str():
     """交互输入提示符。"""
-    return f"{_color('›', C_CYAN)} " if FANCY else f"  {_color('>', C_CYAN)} "
+    tag = f"{_color('[' + PROMPT_TAG + ']', C_YELLOW)} " if PROMPT_TAG else ""
+    return f"{tag}{_color('›', C_CYAN)} " if FANCY else f"  {tag}{_color('>', C_CYAN)} "
 
 
 def turn_start(turn, session_id="", prompt=""):
@@ -1304,6 +1308,8 @@ def print_help():
         ("/provider [name]", "切换 provider"),
         ("/model [provider] [low|medium|xhigh]", "切换模型 / 思考强度"),
         ("/think [fold|stream|off]", "思考显示：折叠成一行 / 流式全文 / 不显示"),
+        ("/plan [任务]", "规划模式：只读摸底 → 追问 → 出方案，批准后自动执行；/plan off 退出，/plan show 看已批准方案"),
+        ("/mcp [on|off 名称]", "MCP 服务器：列出、连接、断开（配置在 agent_config.json 的 mcp.servers）"),
         ("/dir [路径|-]", "查看 / 切换工作目录（- 切回上一个）"),
         ("/probe [force]", "探测模型能力"),
         ("/memory", "查看记忆"),

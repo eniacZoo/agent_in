@@ -62,6 +62,7 @@ _WHITELIST = {
     "max_retries", "retry_base_delay", "rate_limit",
     "capability_ttl_days", "auto_probe",
     "web",
+    "mcp",
 }
 
 # 项目根目录（__file__ 锁定，不随 work_dir 变）

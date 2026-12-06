@@ -60,6 +60,7 @@ class CliState:
         self.leaf_id = leaf_id
         self.prev_work_dir = None     # /dir - 切回用
         self.pending_note = ""        # 下一条用户消息前要告诉模型的话（如工作目录已切换）
+        self.forward_prompt = ""      # 命令处理完要接着交给模型的话（如 /plan 后面带的任务）
 
 
 def handle(prompt, state):
@@ -111,6 +112,8 @@ def handle(prompt, state):
 
 
 def _cmd_new(state, _arg):
+    tools.PLAN_MODE = False
+    ui.PROMPT_TAG = ""
     state.sid = uuid.uuid4().hex[:8]
     state.messages = []
     state.leaf_id = None
@@ -660,6 +663,55 @@ def _cmd_clean(state, arg):
         print(f"    {p}")
 
 
+def _cmd_plan(state, arg):
+    """/plan [任务] 进入规划模式（带任务就直接开始）；/plan off 退出；/plan show 看已批准的方案。"""
+    a = (arg or "").strip()
+    low = a.lower()
+    if low in ("off", "exit", "退出"):
+        tools.PLAN_MODE = False
+        ui.PROMPT_TAG = ""
+        print(f"  {_c(ui.ICO_OK + ' 已退出规划模式', _C_GREEN)}")
+        return
+    if low in ("show", "看", "查看"):
+        tools.WORK_DIR = state.work_dir
+        plan = tools.read_approved_plan(state.work_dir, state.sid)
+        print(plan if plan else "  （本会话还没有批准过方案）")
+        return
+    tools.PLAN_MODE = True
+    ui.PROMPT_TAG = "规划"
+    print(f"  {_c(ui.ICO_OK + ' 规划模式：只读摸底 → 追问 → 出方案，你批准后自动开始执行。/plan off 退出', _C_GREEN)}")
+    if a:
+        state.forward_prompt = a
+
+
+def _cmd_mcp(state, arg):
+    """/mcp 列出服务器；/mcp on 名称 连接并注册工具；/mcp off 名称 断开。"""
+    import mcp_client
+    parts = (arg or "").split()
+    if not parts:
+        rows = mcp_client.status()
+        if not rows:
+            print("  没有配置 MCP 服务器。在 agent_config.json 里加 \"mcp\": {\"servers\": {名称: {...}}}，见 README")
+            return
+        for r in rows:
+            mark = _c("● 已连接", _C_GREEN) if r["connected"] else _c("○ 未连接", _C_GRAY)
+            extra = f"  {r['tools']} 个工具" if r["connected"] else ""
+            err = f"  {_c(r['error'], _C_YELLOW)}" if r.get("error") else ""
+            print(f"  {mark}  {r['name']}  {r['target']}{extra}{err}")
+        return
+    act, names = parts[0].lower(), parts[1:]
+    if act in ("on", "connect") and names:
+        for n in names:
+            ok, msg = mcp_client.connect(n)
+            print(f"  {_c((ui.ICO_OK + ' ') if ok else '[!] ', _C_GREEN if ok else _C_YELLOW)}{msg}")
+        return
+    if act in ("off", "disconnect") and names:
+        for n in names:
+            print("  " + mcp_client.disconnect(n))
+        return
+    print(f"  {_c('用法: /mcp | /mcp on 名称 | /mcp off 名称', _C_YELLOW)}")
+
+
 # 首词 → handler(state, arg)。/ls /memory /logs /quit 在 handle() 里特判。
 _COMMANDS = {
     "/new": _cmd_new,
@@ -683,4 +735,6 @@ _COMMANDS = {
     "/dir": _cmd_dir,
     "/cd": _cmd_dir,
     "/clean": _cmd_clean,
+    "/plan": _cmd_plan,
+    "/mcp": _cmd_mcp,
 }
