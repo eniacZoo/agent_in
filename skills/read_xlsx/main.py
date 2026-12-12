@@ -63,14 +63,21 @@ def _cell_text(c, shared):
 
 
 def _read_openpyxl(path):
-    from openpyxl import load_workbook
-    wb = load_workbook(path, read_only=True, data_only=True)
+    from agent_xlsx import xl
+    wb = xl.load_workbook(path, read_only=True, data_only=False)
+    cache = xl.load_workbook(path, read_only=True, data_only=True)
     try:
         rows_out = []
-        for i, row in enumerate(wb.active.iter_rows(values_only=True)):
-            if i >= MAX_ROWS:
-                break
-            vals = [("" if c is None else str(c)) for c in list(row)[:MAX_COLS]]
+        bounds = dict(max_row=MAX_ROWS, max_col=MAX_COLS)
+        for row, cached in zip(wb.worksheets[0].iter_rows(**bounds),
+                               cache.worksheets[0].iter_rows(**bounds)):
+            vals = []
+            for cell, result in zip(row, cached):
+                if cell.data_type == "f":
+                    value = "空或未知" if result.value is None else str(result.value)
+                    vals.append(f"{cell.value} [缓存:{value}，未重算]")
+                else:
+                    vals.append("" if cell.value is None else str(cell.value))
             while vals and vals[-1] == "":
                 vals.pop()
             if vals:
@@ -81,6 +88,7 @@ def _read_openpyxl(path):
         return "\n".join(rows_out) + extra
     finally:
         wb.close()
+        cache.close()
 
 
 def read_xlsx(path):
@@ -90,7 +98,8 @@ def read_xlsx(path):
     if p.suffix.lower() != ".xlsx":
         return "Error: 只支持 .xlsx: {}".format(path)
     try:
-        import openpyxl  # noqa: F401
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "excel"))
+        import agent_xlsx  # noqa: F401
         return _read_openpyxl(path)
     except ImportError:
         pass
@@ -112,6 +121,9 @@ def read_xlsx(path):
             ref = c.get("r") or ""
             i = _col_index(ref)
             cells[i] = _cell_text(c, shared)
+            formula = c.find(NS + "f")
+            if formula is not None:
+                cells[i] = "={} [缓存:{}，未重算]".format(formula.text or "共享公式", cells[i] or "空或未知")
             if i > max_i:
                 max_i = i
         if max_i < 0:

@@ -1041,7 +1041,7 @@ def _xlsx_value_flags(ws, used_r, used_c, limit=6):
 def _summarize_xlsx(path):
     _ensure_vendor()
     try:
-        import openpyxl
+        from excel.agent_xlsx import xl as openpyxl
     except ImportError:
         return "Error: openpyxl 不可用，无法读取 xlsx（请用 vendor，不要 pip）。"
     try:
@@ -1050,8 +1050,15 @@ def _summarize_xlsx(path):
         return f"Error: 无法打开 xlsx: {type(e).__name__}: {e}"
     try:
         lines = [f"xlsx: {path.name}", f"sheets: {', '.join(wb.sheetnames)}"]
-        for name in wb.sheetnames:
-            ws = wb[name]
+        from excel.agent_xlsx import inspect_book, summary
+        try:
+            check = summary(inspect_book(path, limit=2))
+            if check:
+                lines.extend([check[:1800], "编辑时使用 agent_xlsx.open_edit 和 save_checked，详见 skills/xlsx.md。"])
+        except Exception as exc:
+            lines.append(f"未能检查公式缓存和复杂对象：{exc}。不可据此判定安全。")
+        for ws in wb.worksheets:
+            name = ws.title
             used_r, used_c_raw = _xlsx_used_bounds(ws)
             used_c = min(used_c_raw, OFFICE_MAX_COLS) if used_c_raw else 0
             merges = list(ws.merged_cells.ranges) if getattr(ws, "merged_cells", None) else []
@@ -1550,7 +1557,7 @@ def _shell_env():
     env = os.environ.copy()
     vendor = _vendor_dir()
     old = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = vendor + os.pathsep + old if old else vendor
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [vendor, os.path.join(AGENT_HOME, "excel"), old]))
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUNBUFFERED"] = "1"
     env["AGENT_HOME"] = AGENT_HOME
@@ -1605,7 +1612,7 @@ def _reject_max_column_script(command):
         src = p.read_text(encoding="utf-8", errors="replace")
     except Exception:
         return None
-    return _max_column_error(src)
+    return _xlsx_script_error(src)
 
 
 XLSX_INFLATED_COLS = 300   # max_column 超过这个数，多半是整行刷了格式的空列
@@ -1625,7 +1632,7 @@ def _inflated_sheets(src):
         return found
     try:
         _ensure_vendor()
-        import openpyxl
+        from excel.agent_xlsx import xl as openpyxl
     except Exception:
         return found
     for p in paths[:5]:
@@ -1644,6 +1651,46 @@ def _inflated_sheets(src):
             except Exception:
                 pass
     return found
+
+
+def _xlsx_script_error(src):
+    """拦下能静态确认的缓存视图直接保存。复杂路径还需 save_checked 回读。"""
+    if "load_workbook" in src and "save" in src:
+        import ast
+        try:
+            root = ast.parse(src)
+        except SyntaxError:
+            return _max_column_error(src)
+
+        def scan(scope):
+            cached = set()
+            for stmt in scope.body:
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    if scan(stmt):
+                        return True
+                    continue
+                if isinstance(stmt, ast.Assign):
+                    call = stmt.value
+                    is_cached = isinstance(call, ast.Name) and call.id in cached
+                    if isinstance(call, ast.Call):
+                        func = getattr(call.func, "attr", getattr(call.func, "id", ""))
+                        is_cached = func == "load_workbook" and any(
+                            k.arg == "data_only" and isinstance(k.value, ast.Constant)
+                            and k.value.value is True for k in call.keywords)
+                    for t in stmt.targets:
+                        if isinstance(t, ast.Name):
+                            (cached.add if is_cached else cached.discard)(t.id)
+                for node in ast.walk(stmt):
+                    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                            and node.func.attr == "save" and isinstance(node.func.value, ast.Name)
+                            and node.func.value.id in cached):
+                        return True
+            return False
+
+        if scan(root):
+            return ("Error: 未启动。data_only=True 只读缓存，保存会丢公式。"
+                    "用 agent_xlsx.open_edit 另开公式视图修改，再用 save_checked 另存。")
+    return _max_column_error(src)
 
 
 def _max_column_error(src):
@@ -1951,7 +1998,7 @@ def _run_existing_script(path_arg, args):
         src = path.read_text(encoding="utf-8", errors="replace")
     except OSError as e:
         return f"Error: 读不了脚本：{e}"
-    blocked = _max_column_error(src)
+    blocked = _xlsx_script_error(src)
     if blocked:
         return blocked
     label = "python {}".format(path.name)
@@ -1975,7 +2022,7 @@ def _exec_python(args):
         return _run_existing_script(script_arg, args)
     if not isinstance(code, str) or not code.strip():
         return "Error: 需要 code（新代码）或 script（已有 .py 的路径）"
-    blocked = _max_column_error(code)
+    blocked = _xlsx_script_error(code)
     if blocked:
         return blocked
     save_as = args.get("save_as")

@@ -82,7 +82,7 @@ _OFFICE_DISCIPLINE = """
 ## 办公任务纪律
 思考保持简短。先读对应 skill；列映射一旦清楚立刻写脚本，不要一路 `python -c`。
 探查摘要写 temp/，不要把整表打进对话。表里已有的排名列直接用，不要为公式空转。
-xlsx 用 read_file 看结构，不要按 max_column 扫全表。
+xlsx 用 read_file 看结构，不要按 max_column 扫全表。改表先读 skills/xlsx.md，用 agent_xlsx.open_edit 和 save_checked；data_only=True 只读不保存。
 产物写到用户指定路径且校验通过后**立即停止**：不要再截图、不要再 dump、不要重复校验同一结论。
 """
 
